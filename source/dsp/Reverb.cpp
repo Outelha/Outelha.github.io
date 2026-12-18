@@ -12,6 +12,17 @@ constexpr std::array<std::array<float, 4>, 2> diffuserMs { { { 4.71f, 3.59f, 12.
                                                               { 4.93f, 3.37f, 13.11f, 8.87f } } };
 
 constexpr float modulationDepthSamplesAt48k = 6.0f;
+
+// Mode tables: line-length scale, diffuser coefficient, extra damping (plate is brighter).
+constexpr std::array<float, Reverb::numModes> modeLineScale { 1.0f, 0.55f, 0.75f };
+constexpr std::array<float, Reverb::numModes> modeDiffusion { 0.6f, 0.55f, 0.72f };
+constexpr std::array<float, Reverb::numModes> modeDampingShift { 0.0f, 0.1f, -0.15f };
+
+// Room early reflections: tap times (ms at size 1) and gains, read from the pre-delay line.
+constexpr std::array<float, 6> erMs { 7.3f, 11.9f, 17.1f, 23.3f, 29.7f, 37.9f };
+constexpr std::array<float, 6> erGainL { 0.55f, -0.42f, 0.36f, 0.28f, -0.22f, 0.17f };
+constexpr std::array<float, 6> erGainR { -0.47f, 0.50f, 0.31f, -0.30f, 0.24f, 0.15f };
+constexpr float lowSplitHz = 250.0f;
 constexpr float modulationBaseHz = 0.3f;
 
 // Output tap signs: two mutually orthogonal patterns for L and R.
@@ -30,8 +41,9 @@ void Reverb::prepare (double newSampleRate, int)
     sampleRate = newSampleRate;
     const auto msToSamples = sampleRate * 0.001;
 
+    // The pre-delay line also feeds the room's early reflections (up to ~40 ms * 1.6 after it).
     for (auto& p : predelay)
-        p.prepare (static_cast<std::size_t> (std::ceil (maxPredelayMs * msToSamples)) + 2);
+        p.prepare (static_cast<std::size_t> (std::ceil ((maxPredelayMs + 70.0) * msToSamples)) + 2);
 
     for (std::size_t ch = 0; ch < 2; ++ch)
         for (std::size_t d = 0; d < numDiffusers; ++d)
@@ -53,6 +65,8 @@ void Reverb::prepare (double newSampleRate, int)
     predelaySamples.prepare (sampleRate, 100.0f);
     mix.prepare (sampleRate, 20.0f);
     width.prepare (sampleRate, 20.0f);
+    erLevel.prepare (sampleRate, 60.0f);
+    modAmount.prepare (sampleRate, 100.0f);
     modDepthScale.prepare (sampleRate, 200.0f);
     modRateScale.prepare (sampleRate, 200.0f);
     modDepthScale.snap (1.0f);
@@ -73,9 +87,11 @@ void Reverb::reset() noexcept
         l.reset();
     for (auto& d : damping)
         d.reset();
+    for (auto& d : lowSplit)
+        d.reset();
     for (auto& s : lineLength)
         s.snapToTarget();
-    for (auto* s : { &predelaySamples, &mix, &width })
+    for (auto* s : { &predelaySamples, &mix, &width, &erLevel, &modAmount })
         s->snapToTarget();
     isIdle = false;
 }
@@ -86,7 +102,15 @@ void Reverb::setParameters (const Parameters& p) noexcept
     params.decaySeconds = std::clamp (p.decaySeconds, minDecaySeconds, maxDecaySeconds);
 
     const auto msToSamples = static_cast<float> (sampleRate * 0.001);
-    const auto scale = sizeToScale (p.size);
+    mode = static_cast<Mode> (std::clamp (static_cast<int> (p.mode), 0, numModes - 1));
+    const auto m = static_cast<std::size_t> (mode);
+    const auto scale = sizeToScale (p.size) * modeLineScale[m];
+    for (auto& ch : diffusers)
+        for (auto& ap : ch)
+            ap.g = modeDiffusion[m];
+    erLevel.setTarget (mode == Mode::room ? 1.0f : 0.0f);
+    modAmount.setTarget (4.0f * std::clamp (p.modulation, 0.0f, 1.0f));
+    lowDampingAmount = std::clamp (p.lowDamping, 0.0f, 1.0f);
     for (std::size_t i = 0; i < numLines; ++i)
         lineLength[i].setTarget (baseLineMs[i] * scale * msToSamples);
 
@@ -96,15 +120,17 @@ void Reverb::setParameters (const Parameters& p) noexcept
 
     // Damping: in-loop low-pass from ~18 kHz (bright) down to ~1.2 kHz (dark).
     const auto nyquistSafe = static_cast<float> (sampleRate * 0.45);
-    const auto cutoff = std::min (nyquistSafe, 18000.0f * std::pow (1200.0f / 18000.0f, std::clamp (p.damping, 0.0f, 1.0f)));
+    const auto cutoff = std::min (nyquistSafe, 18000.0f * std::pow (1200.0f / 18000.0f, std::clamp (p.damping + modeDampingShift[m], 0.0f, 1.0f)));
     for (auto& d : damping)
         d.setCutoff (cutoff, sampleRate);
+    for (auto& d : lowSplit)
+        d.setCutoff (lowSplitHz, sampleRate);
 
     if (firstUpdate)
     {
         for (auto& s : lineLength)
             s.snapToTarget();
-        for (auto* s : { &predelaySamples, &mix, &width })
+        for (auto* s : { &predelaySamples, &mix, &width, &erLevel, &modAmount })
             s->snapToTarget();
         firstUpdate = false;
     }
@@ -114,8 +140,13 @@ void Reverb::updateLoopGains() noexcept
 {
     // Per-line gain so every line decays by 60 dB in decaySeconds.
     const auto rt60Samples = params.decaySeconds * static_cast<float> (sampleRate);
+    // Low damping: the band below ~250 Hz decays with a shorter RT60 (down to 30 %).
+    const auto lowRt60Samples = rt60Samples * (1.0f - 0.7f * lowDampingAmount);
     for (std::size_t i = 0; i < numLines; ++i)
+    {
         lineGain[i] = std::pow (10.0f, -3.0f * lineLength[i].getCurrent() / rt60Samples);
+        lowGainRatio[i] = lowDampingAmount > 0.0f ? std::pow (10.0f, -3.0f * lineLength[i].getCurrent() / lowRt60Samples) / lineGain[i] : 1.0f;
+    }
 }
 
 void Reverb::process (float* const* channels, int numChannels, int numSamples) noexcept
@@ -145,14 +176,15 @@ void Reverb::process (float* const* channels, int numChannels, int numSamples) n
     const auto outputScale = 1.0f / std::sqrt (static_cast<float> (numLines));
     const bool stereo = numChannels > 1;
 
-    std::array<float, numLines> y {};
+    std::array<float, numLines> y {}, dampedOut {};
 
     for (int i = 0; i < numSamples; ++i)
     {
         const auto pd = predelaySamples.next();
         const auto m = mix.next();
         const auto w = width.next();
-        const auto depthScale = modDepthScale.next();
+        const auto depthScale = modDepthScale.next() * modAmount.next();
+        const auto er = erLevel.next();
         const auto rateScale = modRateScale.next();
 
         const auto inL = channels[0][i];
@@ -180,7 +212,15 @@ void Reverb::process (float* const* channels, int numChannels, int numSamples) n
                 modPhase[l] -= 1.0f;
             const auto mod = modDepth * depthScale * std::sin (twoPi * modPhase[l]);
             y[l] = lines[l].readLinear (len - 1.0f + mod);
-            sum += lineGain[l] * damping[l].process (y[l]);
+            auto d = damping[l].process (y[l]);
+            if (lowDampingAmount > 0.0f)
+            {
+                // Scale only the low band (below lowSplitHz) by the extra low-frequency loss.
+                const auto lowBand = lowSplit[l].process (d);
+                d += (lowGainRatio[l] - 1.0f) * lowBand;
+            }
+            dampedOut[l] = d;
+            sum += lineGain[l] * d;
         }
 
         // Householder feedback: f = g*d - (2/N) * sum(g*d). Lossless, fully mixing.
@@ -188,7 +228,7 @@ void Reverb::process (float* const* channels, int numChannels, int numSamples) n
         float wetL = 0.0f, wetR = 0.0f;
         for (std::size_t l = 0; l < numLines; ++l)
         {
-            const auto fb = lineGain[l] * damping[l].getState() - reflect;
+            const auto fb = lineGain[l] * dampedOut[l] - reflect;
             const auto in = inputSign[l] * diffused[l & 1u] * 0.5f;
             lines[l].push (fb + in);
             wetL += tapL[l] * y[l];
@@ -196,6 +236,21 @@ void Reverb::process (float* const* channels, int numChannels, int numSamples) n
         }
         wetL *= outputScale;
         wetR *= outputScale;
+
+        // Room: discrete early reflections tapped after the pre-delay, ahead of the tail.
+        if (er > 1.0e-4f)
+        {
+            const auto sizeScale = sizeToScale (params.size);
+            float erL = 0.0f, erR = 0.0f;
+            for (std::size_t k = 0; k < erMs.size(); ++k)
+            {
+                const auto tap = pd + erMs[k] * sizeScale * static_cast<float> (sampleRate * 0.001);
+                erL += erGainL[k] * predelay[0].readLinear (tap);
+                erR += erGainR[k] * predelay[stereo ? 1 : 0].readLinear (tap);
+            }
+            wetL += er * 0.7f * erL;
+            wetR += er * 0.7f * erR;
+        }
 
         // Width (mid/side).
         const auto mid = 0.5f * (wetL + wetR);

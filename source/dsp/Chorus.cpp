@@ -2,6 +2,18 @@
 
 namespace sfx::dsp
 {
+float Chorus::lfo (float phase, float triangle) noexcept
+{
+    // The sine uses the unwrapped phase exactly as 0.7 did, so sine presets stay bit-identical.
+    const auto sine = std::sin (twoPi * phase);
+    if (triangle <= 0.0f)
+        return sine;
+    phase -= std::floor (phase);
+    // Triangle in [-1, 1] with the same phase as the sine (peak at 0.25).
+    const auto tri = phase < 0.25f ? 4.0f * phase : phase < 0.75f ? 2.0f - 4.0f * phase : 4.0f * phase - 4.0f;
+    return sine + triangle * (tri - sine);
+}
+
 void Chorus::prepare (double newSampleRate, int)
 {
     sampleRate = newSampleRate;
@@ -24,6 +36,8 @@ void Chorus::prepare (double newSampleRate, int)
     delayWander.prepare (sampleRate, 0.12f, 0xc0ffee2u);
     jitterL.prepare (sampleRate, 7.0f, 0xc0ffee3u);
     jitterR.prepare (sampleRate, 7.0f, 0xc0ffee4u);
+    drive.prepare (sampleRate, 40.0f);
+    triangleAmount.prepare (sampleRate, 40.0f);
 
     firstUpdate = true;
     reset();
@@ -35,7 +49,9 @@ void Chorus::reset() noexcept
         d.reset();
     lfoPhase = 0.0f;
     lastWet = {};
-    for (auto* s : { &rate, &depthMs, &delaySamples, &mix, &feedback, &width, &drift, &instability })
+    for (auto& t : bbdTone)
+        t.reset();
+    for (auto* s : { &rate, &depthMs, &delaySamples, &mix, &feedback, &width, &drift, &instability, &drive, &triangleAmount })
         s->snapToTarget();
 }
 
@@ -51,10 +67,12 @@ void Chorus::setParameters (const Parameters& p) noexcept
     mix.setTarget (p.enabled ? std::clamp (p.mix, 0.0f, 1.0f) : 0.0f);
     feedback.setTarget (std::clamp (p.feedback, 0.0f, maxFeedback));
     width.setTarget (std::clamp (p.width, 0.0f, 1.0f));
+    drive.setTarget (std::clamp (p.drive, 0.0f, 1.0f));
+    triangleAmount.setTarget (p.waveform == Waveform::triangle ? 1.0f : 0.0f);
 
     if (firstUpdate)
     {
-        for (auto* s : { &rate, &depthMs, &delaySamples, &mix, &feedback, &width, &drift, &instability })
+        for (auto* s : { &rate, &depthMs, &delaySamples, &mix, &feedback, &width, &drift, &instability, &drive, &triangleAmount })
             s->snapToTarget();
         firstUpdate = false;
     }
@@ -93,6 +111,11 @@ void Chorus::process (float* const* channels, int numChannels, int numSamples) n
 
         float dryGain, wetGain;
         equalPowerMix (m, dryGain, wetGain);
+        const auto drv = drive.next();
+        const auto tri = triangleAmount.next();
+        if (drv > 0.0f && i % 32 == 0)
+            for (auto& t : bbdTone)
+                t.setCutoff (12000.0f - 7000.0f * drv, sampleRate);
 
         std::array<float, maxChannels> wet {};
         for (int ch = 0; ch < numChannels; ++ch)
@@ -107,9 +130,16 @@ void Chorus::process (float* const* channels, int numChannels, int numSamples) n
             {
                 // Voices 180 degrees apart within a channel, channels 90 degrees apart.
                 const auto phase = lfoPhase + 0.5f * static_cast<float> (v) + 0.25f * static_cast<float> (ch);
-                sum += line.readCubic (centre + jitter[c] + swing * std::sin (twoPi * phase));
+                sum += line.readCubic (centre + jitter[c] + swing * lfo (phase, tri));
             }
             wet[c] = sum * (1.0f / static_cast<float> (voicesPerChannel));
+            if (drv > 0.0f)
+            {
+                // Analog voices: soft clipping with level compensation plus bucket-brigade darkening.
+                const auto g = 1.0f + 5.0f * drv;
+                const auto shaped = std::tanh (wet[c] * g) / g * (1.0f + 0.6f * drv);
+                wet[c] += drv * (bbdTone[c].process (shaped) - wet[c]);
+            }
             lastWet[c] = wet[c];
         }
 

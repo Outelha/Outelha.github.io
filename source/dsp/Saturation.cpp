@@ -42,6 +42,25 @@ float Saturation::compensationGain (Mode mode, float driveGain) noexcept
     return out > 1.0e-6f ? referenceLevel / out : 1.0f;
 }
 
+float Saturation::bandwidthToQ (float octaves) noexcept
+{
+    const auto n = std::clamp (octaves, minBandwidth, maxBandwidth);
+    const auto p = std::pow (2.0f, n);
+    return std::sqrt (p) / (p - 1.0f);
+}
+
+void Saturation::updateEmphasis() noexcept
+{
+    const auto f = focusHz.getCurrent(), db = focusDb.getCurrent(), q = focusQ.getCurrent();
+    const auto pre = Biquad::peaking (f, q, db, sampleRate);
+    const auto post = Biquad::peaking (f, q, -db, sampleRate);
+    for (auto& ch : state)
+    {
+        ch.emphasis.setCoefficients (pre);
+        ch.deEmphasis.setCoefficients (post);
+    }
+}
+
 void Saturation::prepare (double newSampleRate, int)
 {
     sampleRate = newSampleRate;
@@ -51,6 +70,8 @@ void Saturation::prepare (double newSampleRate, int)
 
     drift.prepare (sampleRate, 100.0f);
     instability.prepare (sampleRate, 100.0f);
+    for (auto* s : { &focusHz, &focusDb, &focusQ })
+        s->prepare (sampleRate, 40.0f);
     driveWander.prepare (sampleRate, 0.15f, 0x5a7u);
     driveFlicker.prepare (sampleRate, 8.0f, 0x5a8u);
     modeFadeLength = std::max (1, static_cast<int> (sampleRate * 0.01)); // 10 ms
@@ -66,11 +87,14 @@ void Saturation::reset() noexcept
         ch.dc.reset();
         ch.toneSplit.setCutoff (toneSplitHz, sampleRate);
         ch.toneSplit.reset();
+        ch.emphasis.reset();
+        ch.deEmphasis.reset();
     }
     modeFadeRemaining = 0;
     previousMode = params.mode;
-    for (auto* s : { &driveGain, &compGain, &outGain, &mix, &lowGain, &highGain })
+    for (auto* s : { &driveGain, &compGain, &outGain, &mix, &lowGain, &highGain, &focusHz, &focusDb, &focusQ })
         s->snapToTarget();
+    updateEmphasis();
 }
 
 void Saturation::setParameters (const Parameters& p) noexcept
@@ -92,11 +116,15 @@ void Saturation::setParameters (const Parameters& p) noexcept
     mix.setTarget (p.enabled ? std::clamp (p.mix, 0.0f, 1.0f) : 0.0f);
     lowGain.setTarget (dbToGain (-tone * toneRangeDb));
     highGain.setTarget (dbToGain (tone * toneRangeDb));
+    focusHz.setTarget (std::clamp (p.focusHz, minFocusHz, maxFocusHz));
+    focusDb.setTarget (std::clamp (p.focus, 0.0f, 1.0f) * maxFocusDb);
+    focusQ.setTarget (bandwidthToQ (p.focusBandwidth));
 
     if (firstUpdate)
     {
-        for (auto* s : { &driveGain, &compGain, &outGain, &mix, &lowGain, &highGain })
+        for (auto* s : { &driveGain, &compGain, &outGain, &mix, &lowGain, &highGain, &focusHz, &focusDb, &focusQ })
             s->snapToTarget();
+        updateEmphasis();
         previousMode = p.mode;
         firstUpdate = false;
     }
@@ -113,8 +141,28 @@ void Saturation::process (float* const* channels, int numChannels, int numSample
         return;
     }
 
+    // The emphasis pair only runs while focus is (or is fading) above zero, so presets that
+    // do not use it are processed exactly as before.
+    const bool focusActive = focusDb.getTarget() > 0.0f || focusDb.getCurrent() > 1.0e-4f;
+    if (! focusActive && focusWasActive)
+        for (auto& ch : state)
+        {
+            ch.emphasis.reset();
+            ch.deEmphasis.reset();
+        }
+    focusWasActive = focusActive;
+
     for (int i = 0; i < numSamples; ++i)
     {
+        if (focusActive)
+        {
+            focusHz.next();
+            focusDb.next();
+            focusQ.next();
+            if (i % coefficientInterval == 0)
+                updateEmphasis();
+        }
+
         const auto movementDb = 1.5f * drift.next() * driveWander.next() + 1.0f * instability.next() * driveFlicker.next();
         const auto g = driveGain.next() * (movementDb != 0.0f ? dbToGain (movementDb) : 1.0f);
         const auto comp = compGain.next() * outGain.next();
@@ -130,18 +178,20 @@ void Saturation::process (float* const* channels, int numChannels, int numSample
         {
             auto& st = state[static_cast<std::size_t> (ch)];
             const auto dry = channels[ch][i];
-            const auto driven = dry * g;
+            const auto driven = (focusActive ? st.emphasis.process (dry) : dry) * g;
 
             auto wet = shape (params.mode, driven);
             if (fade > 0.0f)
                 wet = wet * (1.0f - fade) + shape (previousMode, driven) * fade;
+            if (focusActive)
+                wet = st.deEmphasis.process (wet);
 
             wet = st.dc.process (wet) * comp;
 
             const auto low = st.toneSplit.process (wet);
             wet = low * lo + (wet - low) * hi;
 
-            channels[ch][i] = dry + wetAmount * (wet - dry);
+            channels[ch][i] = dry + wetAmount * sanitise (wet - dry);
         }
     }
 }

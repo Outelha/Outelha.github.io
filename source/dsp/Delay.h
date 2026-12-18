@@ -11,6 +11,15 @@ namespace sfx::dsp
 class Delay
 {
 public:
+    // Echo character. Digital is the original SHOBEATS delay.
+    enum class Mode
+    {
+        digital = 0, // clean repeats, filters only
+        tape,        // asymmetric saturation, darker repeats, slow wow on the repeats
+        analog       // bucket-brigade style: dark, soft-clipped, a little clock noise
+    };
+    static constexpr int numModes = 3;
+
     static constexpr float minTimeMs = 1.0f, maxTimeMs = 2000.0f;
     static constexpr float maxFeedback = 0.95f;
 
@@ -26,7 +35,17 @@ public:
         float width = 1.0f;
         float mix = 0.3f;
         bool enabled = true;
+
+        // Added in 0.8. Defaults reproduce the earlier sound exactly.
+        Mode mode = Mode::digital;
+        float drive = 0.0f;       // 0..1: saturation inside the feedback loop (0 = the gentle legacy limiter)
+        float modDepth = 0.0f;    // 0..1: delay-time modulation (chorused / tape-wobble repeats)
+        float modRateHz = 0.5f;
+        bool freeze = false;      // hold the current repeats: input muted, loop gain 1, no filtering
     };
+
+    static constexpr float maxModMs = 4.0f;
+    static constexpr float minModRateHz = 0.05f, maxModRateHz = 8.0f;
 
     void prepare (double sampleRate, int numChannels);
     void reset() noexcept;
@@ -52,5 +71,10 @@ private:
     std::array<Svf, 2> lowCut, highCut;
     RandomDrift wobble, wander, jitter;
     Smoother time, feedback, lowCutHz, highCutHz, width, mix, drift, instability;
+    Smoother drive, modDepth, modRate, freezeAmount, character;
+    Mode mode = Mode::digital, previousMode = Mode::digital;
+    std::array<OnePoleLowpass, 2> colour; // extra per-repeat darkening of the tape / analog modes
+    Noise clockNoise { 0xbbd0c1u };
+    float modPhase = 0.0f;
 };
 } // namespace sfx::dsp

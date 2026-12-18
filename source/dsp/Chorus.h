@@ -12,6 +12,13 @@ namespace sfx::dsp
 class Chorus
 {
 public:
+    enum class Waveform
+    {
+        sine = 0,
+        triangle // linear sweeps: a more even, "classic ensemble" pitch movement
+    };
+    static constexpr int numWaveforms = 2;
+
     static constexpr float minRateHz = 0.05f, maxRateHz = 5.0f;
     static constexpr float minDelayMs = 5.0f, maxDelayMs = 30.0f;
     static constexpr float maxModulationMs = 5.0f;
@@ -26,6 +33,10 @@ public:
         float width = 1.0f;    // 0 = mono wet, 1 = full stereo
         float mix = 0.5f;
         bool enabled = true;
+
+        // Added in 0.8. Defaults reproduce the earlier sound exactly.
+        Waveform waveform = Waveform::sine;
+        float drive = 0.0f; // 0..1 analog (bucket-brigade style) saturation and darkening of the wet voices
     };
 
     void prepare (double sampleRate, int numChannels);
@@ -53,5 +64,8 @@ private:
     Smoother rate, depthMs, delaySamples, mix, feedback, width, drift, instability;
     RandomDrift rateWander, delayWander, jitterL, jitterR;
     std::array<float, maxChannels> lastWet {};
+    Smoother drive, triangleAmount;
+    std::array<OnePoleLowpass, maxChannels> bbdTone;
+    static float lfo (float phase, float triangle) noexcept;
 };
 } // namespace sfx::dsp

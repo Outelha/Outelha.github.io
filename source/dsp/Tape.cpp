@@ -11,7 +11,12 @@ float magnetise (float x) noexcept { return std::tanh (x + bias) - std::tanh (bi
 void Tape::prepare (double newSampleRate, int)
 {
     sampleRate = newSampleRate;
-    const auto maxDelay = static_cast<std::size_t> (std::ceil ((maxWowMs * 2.0f + maxFlutterMs * 2.0f + 2.0f) * 0.001 * sampleRate)) + 8;
+    // 0.7 sized the line for the wow/flutter swing only; when Drift/Unstable push the swing
+    // past it, the read position is clamped at that size. That clamp is part of the sound of
+    // existing presets, so it is kept exactly (legacyReadLimit) and Scrape gets extra room.
+    const auto legacyDelay = static_cast<std::size_t> (std::ceil ((maxWowMs * 2.0f + maxFlutterMs * 2.0f + 2.0f) * 0.001 * sampleRate)) + 8;
+    legacyReadLimit = static_cast<float> (legacyDelay - 2);
+    const auto maxDelay = legacyDelay + static_cast<std::size_t> (std::ceil (maxScrapeMs * 2.0f * 0.001 * sampleRate)) + 2;
     for (auto& d : delays)
         d.prepare (maxDelay);
 
@@ -20,6 +25,9 @@ void Tape::prepare (double newSampleRate, int)
     for (auto* s : { &wow, &flutter, &age, &drift, &instability })
         s->prepare (sampleRate, 80.0f);
     baseDelay.prepare (sampleRate, 300.0f);
+    for (auto* s : { &wowRate, &flutterRate, &scrape, &flux, &lowCutHz })
+        s->prepare (sampleRate, 60.0f);
+    fluxDrift.prepare (sampleRate, 4.0f, 0xf1a7u);
 
     wowDrift.prepare (sampleRate, 0.7f, 0xabcdefu);
     flutterDrift.prepare (sampleRate, 9.0f, 0x13579bu);
@@ -40,9 +48,13 @@ void Tape::reset() noexcept
         headLoss[c].reset();
         hissFilter[c].setCutoff (7000.0f, sampleRate);
         hissFilter[c].reset();
+        lowCut[c].reset();
+        fluxTone[c].reset();
     }
+    scrapeBand.reset();
     wowPhase = flutterPhase = 0.0f;
-    for (auto* s : { &drive, &comp, &wow, &flutter, &noiseLevel, &age, &mix, &drift, &instability, &baseDelay })
+    for (auto* s : { &drive, &comp, &wow, &flutter, &noiseLevel, &age, &mix, &drift, &instability, &baseDelay, &wowRate, &flutterRate,
+                     &scrape, &flux, &lowCutHz })
         s->snapToTarget();
 }
 
@@ -58,13 +70,27 @@ void Tape::setParameters (const Parameters& p) noexcept
     age.setTarget (std::clamp (p.age, 0.0f, 1.0f));
     mix.setTarget (p.enabled ? std::clamp (p.mix, 0.0f, 1.0f) : 0.0f);
 
+    wowRate.setTarget (std::clamp (p.wowRateHz, minWowRateHz, maxWowRateHz));
+    flutterRate.setTarget (std::clamp (p.flutterRateHz, minFlutterRateHz, maxFlutterRateHz));
+    scrape.setTarget (std::clamp (p.scrape, 0.0f, 1.0f));
+    flux.setTarget (std::clamp (p.flux, 0.0f, 1.0f));
+    const auto lc = std::clamp (p.lowCutHz, minLowCutHz, maxLowCutHz);
+    lowCutHz.setTarget (lc);
+    const bool wantLowCut = lc > minLowCutHz + 0.5f;
+    if (wantLowCut && ! lowCutOn)
+        for (auto& f : lowCut)
+            f.reset();
+    lowCutOn = wantLowCut;
+
     paramWow = std::clamp (p.wow, 0.0f, 1.0f);
     paramFlutter = std::clamp (p.flutter, 0.0f, 1.0f);
+    paramScrape = std::clamp (p.scrape, 0.0f, 1.0f);
     updateBaseDelay();
 
     if (firstUpdate)
     {
-        for (auto* s : { &drive, &comp, &wow, &flutter, &noiseLevel, &age, &mix, &drift, &instability, &baseDelay })
+        for (auto* s : { &drive, &comp, &wow, &flutter, &noiseLevel, &age, &mix, &drift, &instability, &baseDelay, &wowRate, &flutterRate,
+                         &scrape, &flux, &lowCutHz })
             s->snapToTarget();
         firstUpdate = false;
     }
@@ -82,7 +108,8 @@ void Tape::setMovement (Movement m) noexcept
 void Tape::updateBaseDelay() noexcept
 {
     // The delay centre only needs to be as large as the total modulation swing.
-    const auto swingMs = (paramWow + 0.6f * movement.drift) * maxWowMs + (paramFlutter + 0.6f * movement.unstable) * maxFlutterMs;
+    const auto swingMs = (paramWow + 0.6f * movement.drift) * maxWowMs + (paramFlutter + 0.6f * movement.unstable) * maxFlutterMs
+                         + paramScrape * maxScrapeMs;
     baseDelay.setTarget ((swingMs + 0.3f) * 0.001f * static_cast<float> (sampleRate));
 }
 
@@ -114,29 +141,49 @@ void Tape::process (float* const* channels, int numChannels, int numSamples) noe
         const auto slow = drift.next();
         const auto unstable = instability.next();
         const auto centre = baseDelay.next();
+        const auto wr = wowRate.next();
+        const auto fr = flutterRate.next();
+        const auto sc = scrape.next();
+        const auto fx = flux.next();
+        const auto lc = lowCutHz.next();
 
         if (i % coefficientInterval == 0)
         {
             // Head loss: 18 kHz when new, down to ~3.5 kHz when worn.
             const auto cutoff = 18000.0f * std::pow (3500.0f / 18000.0f, a);
             for (int ch = 0; ch < numChannels; ++ch)
-                headLoss[static_cast<std::size_t> (ch)].setCutoff (cutoff, sampleRate, 0.75f);
+            {
+                const auto cc = static_cast<std::size_t> (ch);
+                headLoss[cc].setCutoff (cutoff, sampleRate, 0.75f);
+                if (lowCutOn)
+                    lowCut[cc].setCutoff (lc, sampleRate, 0.6f);
+                fluxTone[cc].setCutoff (cutoff * 0.5f, sampleRate);
+            }
+            scrapeBand.setCutoff (85.0f, sampleRate, 0.9f);
         }
 
-        // Wow: slow sine with a drifting rate; flutter: faster sine plus random scrape.
-        const auto wowRate = 0.55f * (1.0f + 0.3f * wowDrift.next());
-        wowPhase += wowRate / sr;
+        // Wow: slow sine with a drifting rate; flutter: faster sine plus random component.
+        // The two have independent rates so they never move in step.
+        const auto wowHz = wr * (1.0f + 0.3f * wowDrift.next());
+        wowPhase += wowHz / sr;
         wowPhase -= std::floor (wowPhase);
-        flutterPhase += 6.5f / sr;
+        flutterPhase += fr / sr;
         flutterPhase -= std::floor (flutterPhase);
 
         const auto wowMod = (w + 0.6f * slow) * maxWowMs * std::sin (twoPi * wowPhase);
         const auto flutterMod = (f + 0.6f * unstable) * maxFlutterMs
                                 * (0.7f * std::sin (twoPi * flutterPhase) + 0.3f * flutterDrift.next());
-        const auto modSamples = (wowMod + flutterMod) * msToSamples;
+        // Scrape flutter: band-limited noise around 85 Hz moves the read head by a few
+        // microseconds, which roughens sustained notes without audible vibrato.
+        const auto scrapeMod = sc > 0.0f ? sc * maxScrapeMs * std::clamp (3.0f * scrapeBand.process (scrapeNoise.nextBipolar()).band, -1.0f, 1.0f) : 0.0f;
+        const auto modSamples = (wowMod + flutterMod + scrapeMod) * msToSamples;
+        const auto readLimit = sc > 0.0f ? legacyReadLimit + sc * maxScrapeMs * 2.0f * msToSamples : legacyReadLimit;
 
         // Dropouts: random dips in level, only with age.
-        const auto dip = 1.0f - std::max (a * a * 0.6f, unstable * 0.35f) * std::max (0.0f, dropout.next());
+        auto dip = 1.0f - std::max (a * a * 0.6f, unstable * 0.35f) * std::max (0.0f, dropout.next());
+        // Flux: uneven magnetisation, a gentle random level (up to -3 dB) and treble movement.
+        const auto fluxValue = fx > 0.0f ? 0.5f + 0.5f * fluxDrift.next() : 0.0f;
+        dip *= 1.0f - 0.3f * fx * fluxValue;
 
         for (int ch = 0; ch < numChannels; ++ch)
         {
@@ -144,8 +191,12 @@ void Tape::process (float* const* channels, int numChannels, int numSamples) noe
             const auto dry = channels[ch][i];
             auto x = dc[cc].process (magnetise (dry * g)) * c;
             delays[cc].push (x);
-            x = delays[cc].readCubic (std::max (1.0f, centre + modSamples));
+            x = delays[cc].readCubic (std::clamp (centre + modSamples, 1.0f, readLimit));
             x = headLoss[cc].lowpass (x) * dip;
+            if (fx > 0.0f)
+                x += 0.6f * fx * fluxValue * (fluxTone[cc].process (x) - x);
+            if (lowCutOn)
+                x = lowCut[cc].highpass (x);
             x += n * 0.03f * hissFilter[cc].process (hiss[cc].nextBipolar());
             channels[ch][i] = dry + m * (x - dry);
         }

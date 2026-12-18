@@ -218,6 +218,98 @@ private:
     float ic1 = 0.0f, ic2 = 0.0f;
 };
 
+// Transposed direct-form II biquad with RBJ ("Audio EQ Cookbook") designs.
+// Peaking filters with +G and -G dB at the same frequency and Q are exact inverses,
+// which the saturation's frequency focus relies on.
+class Biquad
+{
+public:
+    struct Coefficients
+    {
+        float b0 = 1.0f, b1 = 0.0f, b2 = 0.0f, a1 = 0.0f, a2 = 0.0f;
+
+        // Magnitude response in dB at 'hz' (used for frequency-response displays and tests).
+        float magnitudeDb (float hz, double sampleRate) const noexcept
+        {
+            const auto w = twoPi * hz / static_cast<float> (sampleRate);
+            const auto c1 = std::cos (w), s1 = std::sin (w), c2 = std::cos (2.0f * w), s2 = std::sin (2.0f * w);
+            const auto nr = b0 + b1 * c1 + b2 * c2, ni = -(b1 * s1 + b2 * s2);
+            const auto dr = 1.0f + a1 * c1 + a2 * c2, di = -(a1 * s1 + a2 * s2);
+            const auto num = nr * nr + ni * ni, den = std::max (1.0e-20f, dr * dr + di * di);
+            return 10.0f * std::log10 (std::max (1.0e-20f, num / den));
+        }
+    };
+
+    static float clampHz (float hz, double sampleRate) noexcept { return std::clamp (hz, 10.0f, static_cast<float> (sampleRate) * 0.45f); }
+
+    static Coefficients peaking (float hz, float q, float gainDb, double sampleRate) noexcept
+    {
+        const auto A = std::pow (10.0f, gainDb / 40.0f);
+        const auto w = twoPi * clampHz (hz, sampleRate) / static_cast<float> (sampleRate);
+        const auto alpha = std::sin (w) / (2.0f * std::max (0.05f, q));
+        const auto cw = std::cos (w);
+        const auto a0 = 1.0f + alpha / A;
+        return normalise ({ 1.0f + alpha * A, -2.0f * cw, 1.0f - alpha * A, -2.0f * cw, 1.0f - alpha / A }, a0);
+    }
+
+    static Coefficients lowShelf (float hz, float gainDb, double sampleRate) noexcept
+    {
+        const auto A = std::pow (10.0f, gainDb / 40.0f);
+        const auto w = twoPi * clampHz (hz, sampleRate) / static_cast<float> (sampleRate);
+        const auto cw = std::cos (w), alpha = std::sin (w) / std::sqrt (2.0f); // shelf slope S = 1
+        const auto sq = 2.0f * std::sqrt (A) * alpha;
+        const auto a0 = (A + 1.0f) + (A - 1.0f) * cw + sq;
+        return normalise ({ A * ((A + 1.0f) - (A - 1.0f) * cw + sq), 2.0f * A * ((A - 1.0f) - (A + 1.0f) * cw),
+                            A * ((A + 1.0f) - (A - 1.0f) * cw - sq), -2.0f * ((A - 1.0f) + (A + 1.0f) * cw),
+                            (A + 1.0f) + (A - 1.0f) * cw - sq },
+                          a0);
+    }
+
+    static Coefficients highShelf (float hz, float gainDb, double sampleRate) noexcept
+    {
+        const auto A = std::pow (10.0f, gainDb / 40.0f);
+        const auto w = twoPi * clampHz (hz, sampleRate) / static_cast<float> (sampleRate);
+        const auto cw = std::cos (w), alpha = std::sin (w) / std::sqrt (2.0f);
+        const auto sq = 2.0f * std::sqrt (A) * alpha;
+        const auto a0 = (A + 1.0f) - (A - 1.0f) * cw + sq;
+        return normalise ({ A * ((A + 1.0f) + (A - 1.0f) * cw + sq), -2.0f * A * ((A - 1.0f) + (A + 1.0f) * cw),
+                            A * ((A + 1.0f) + (A - 1.0f) * cw - sq), 2.0f * ((A - 1.0f) - (A + 1.0f) * cw),
+                            (A + 1.0f) - (A - 1.0f) * cw - sq },
+                          a0);
+    }
+
+    void setCoefficients (const Coefficients& c) noexcept { k = c; }
+    const Coefficients& getCoefficients() const noexcept { return k; }
+    void reset() noexcept { z1 = z2 = 0.0f; }
+
+    float process (float x) noexcept
+    {
+        const auto y = k.b0 * x + z1;
+        z1 = k.b1 * x - k.a1 * y + z2;
+        z2 = k.b2 * x - k.a2 * y;
+        return y;
+    }
+
+private:
+    static Coefficients normalise (Coefficients c, float a0) noexcept
+    {
+        const auto inv = 1.0f / a0;
+        return { c.b0 * inv, c.b1 * inv, c.b2 * inv, c.a1 * inv, c.a2 * inv };
+    }
+
+    Coefficients k;
+    float z1 = 0.0f, z2 = 0.0f;
+};
+
+// Flushes values that are too small to matter (avoids denormal slowdowns in feedback
+// loops on hosts that do not enable flush-to-zero) and replaces non-finite values by 0.
+inline float sanitise (float x) noexcept
+{
+    if (! std::isfinite (x))
+        return 0.0f;
+    return std::abs (x) < 1.0e-15f ? 0.0f : x;
+}
+
 // Smoothed random walk in [-1, 1], used for analog-style drift.
 class RandomDrift
 {

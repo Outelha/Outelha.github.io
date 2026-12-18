@@ -35,7 +35,22 @@ public:
         float mix = 1.0f;      // 0 = dry, 1 = fully saturated
         Mode mode = Mode::soft;
         bool enabled = true;
+
+        // Frequency focus (pre/de-emphasis). The band around focusHz is boosted by up to
+        // maxFocusDb before the shaper and cut by exactly the same amount after it, so the
+        // clean (small-signal) response stays flat while the distortion concentrates in that
+        // band. focus = 0 bypasses the emphasis filters entirely (legacy sound).
+        float focusHz = 1000.0f;
+        float focus = 0.0f;           // 0..1
+        float focusBandwidth = 1.5f;  // octaves
     };
+
+    static constexpr float minFocusHz = 80.0f, maxFocusHz = 8000.0f;
+    static constexpr float maxFocusDb = 18.0f;
+    static constexpr float minBandwidth = 0.3f, maxBandwidth = 4.0f;
+
+    // Peaking-filter Q for a bandwidth in octaves (RBJ cookbook relation).
+    static float bandwidthToQ (float octaves) noexcept;
 
     // Raw transfer function (no drive, no compensation). Exposed for the UI curve display.
     static float shape (Mode mode, float x) noexcept;
@@ -63,7 +78,10 @@ private:
     {
         DcBlocker dc;
         OnePoleLowpass toneSplit;
+        Biquad emphasis, deEmphasis;
     };
+    void updateEmphasis() noexcept;
+    static constexpr int coefficientInterval = 32;
 
     std::array<ChannelState, maxChannels> state {};
     double sampleRate = 44100.0;
@@ -73,7 +91,9 @@ private:
     int modeFadeRemaining = 0, modeFadeLength = 1;
 
     Smoother driveGain, compGain, outGain, mix, lowGain, highGain, drift, instability;
+    Smoother focusHz, focusDb, focusQ;
     RandomDrift driveWander, driveFlicker;
     bool firstUpdate = true;
+    bool focusWasActive = false;
 };
 } // namespace sfx::dsp

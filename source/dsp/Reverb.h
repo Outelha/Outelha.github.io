@@ -12,6 +12,16 @@ namespace sfx::dsp
 class Reverb
 {
 public:
+    // Reverb characters. All use the same 8-line network with different line scaling,
+    // diffusion and early reflections.
+    enum class Mode
+    {
+        classic = 0, // the original SHOBEATS reverb: smooth, diffuse, hall-like
+        room,        // shorter lines plus discrete early reflections: close, wooden
+        plate        // dense, bright, fast build-up without early reflections
+    };
+    static constexpr int numModes = 3;
+
     static constexpr float minDecaySeconds = 0.2f, maxDecaySeconds = 20.0f;
     static constexpr float maxPredelayMs = 250.0f;
 
@@ -24,6 +34,11 @@ public:
         float width = 1.0f;         // 0 = mono, 1 = full stereo
         float mix = 0.3f;
         bool enabled = true;
+
+        // Added in 0.8. Defaults reproduce the earlier sound exactly.
+        Mode mode = Mode::classic;
+        float lowDamping = 0.0f;  // 0..1: shortens the decay below ~250 Hz (clearer, less boomy tails)
+        float modulation = 0.25f; // 0..1: delay-line modulation depth; 0.25 = the original depth
     };
 
     void prepare (double sampleRate, int numChannels);
@@ -50,9 +65,9 @@ private:
     {
         DelayLine line;
         std::size_t length = 1;
+        float g = 0.6f;
         float process (float x) noexcept
         {
-            constexpr float g = 0.6f;
             const auto delayed = line.readInteger (length - 1);
             const auto v = x + g * delayed;
             line.push (v);
@@ -74,6 +89,11 @@ private:
     std::array<DelayLine, numLines> lines;
     std::array<OnePoleLowpass, numLines> damping;
     std::array<float, numLines> lineGain {};
+    std::array<float, numLines> lowGainRatio {};
+    std::array<OnePoleLowpass, numLines> lowSplit;
+    float lowDampingAmount = 0.0f;
+    Mode mode = Mode::classic;
+    Smoother erLevel, modAmount;
     std::array<float, numLines> modPhase {};
     std::array<Smoother, numLines> lineLength;
 

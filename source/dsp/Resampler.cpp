@@ -10,6 +10,7 @@ void Resampler::prepare (double newSampleRate, int)
     filterHz.prepare (sampleRate, 30.0f);
     jitter.prepare (sampleRate, 30.0f);
     mix.prepare (sampleRate, 20.0f);
+    drive.prepare (sampleRate, 30.0f);
     drift.prepare (sampleRate, 100.0f);
     instability.prepare (sampleRate, 100.0f);
     clockWander.prepare (sampleRate, 0.2f, 0xa11ce5u);
@@ -23,7 +24,9 @@ void Resampler::reset() noexcept
     held = {};
     for (auto& f : filters)
         f.reset();
-    for (auto* s : { &rate, &bits, &filterHz, &jitter, &mix, &drift, &instability })
+    for (auto& f : antiAlias)
+        f.reset();
+    for (auto* s : { &rate, &bits, &filterHz, &jitter, &mix, &drift, &instability, &drive })
         s->snapToTarget();
 }
 
@@ -34,10 +37,15 @@ void Resampler::setParameters (const Parameters& p) noexcept
     filterHz.setTarget (std::clamp (p.filterHz, minFilterHz, maxFilterHz));
     jitter.setTarget (std::clamp (p.jitter, 0.0f, 1.0f));
     mix.setTarget (p.enabled ? std::clamp (p.mix, 0.0f, 1.0f) : 0.0f);
+    drive.setTarget (dbToGain (std::clamp (p.driveDb, 0.0f, maxDriveDb)));
+    if (p.preFilter && ! preFilterOn)
+        for (auto& f : antiAlias)
+            f.reset();
+    preFilterOn = p.preFilter;
 
     if (firstUpdate)
     {
-        for (auto* s : { &rate, &bits, &filterHz, &jitter, &mix, &drift, &instability })
+        for (auto* s : { &rate, &bits, &filterHz, &jitter, &mix, &drift, &instability, &drive })
             s->snapToTarget();
         firstUpdate = false;
     }
@@ -62,10 +70,15 @@ void Resampler::process (float* const* channels, int numChannels, int numSamples
         const auto fc = filterHz.next();
         const auto j = std::min (1.0f, jitter.next() + 0.6f * instability.next());
         const auto m = mix.next();
+        const auto g = drive.next();
 
         if (i % coefficientInterval == 0)
             for (int ch = 0; ch < numChannels; ++ch)
+            {
                 filters[static_cast<std::size_t> (ch)].setCutoff (fc, sampleRate, 0.9f);
+                if (preFilterOn)
+                    antiAlias[static_cast<std::size_t> (ch)].setCutoff (0.45f * r, sampleRate, 0.7071f);
+            }
 
         // Sample clock: when the phase wraps, grab a new sample. Jitter randomises each period.
         phase += clockIncrement;
@@ -84,8 +97,15 @@ void Resampler::process (float* const* channels, int numChannels, int numSamples
         {
             const auto c = static_cast<std::size_t> (ch);
             const auto dry = channels[ch][i];
+            // The anti-alias filter runs every sample (it must see the full-rate signal).
+            const auto in = preFilterOn ? antiAlias[c].lowpass (dry) : dry;
             if (sampleNow)
-                held[c] = std::round (std::clamp (dry, -1.0f, 1.0f) * levels) / levels;
+            {
+                if (g > 1.0001f)
+                    held[c] = std::round (std::tanh (in * g) * levels) / levels * (0.25f / std::tanh (0.25f * g)); // driven converter: soft clip, matched at -12 dBFS
+                else
+                    held[c] = std::round (std::clamp (in, -1.0f, 1.0f) * levels) / levels;
+            }
 
             const auto wet = filters[c].lowpass (held[c]);
             channels[ch][i] = dry + m * (wet - dry);

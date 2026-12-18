@@ -20,6 +20,9 @@ float blockPeak (const juce::dsp::AudioBlock<float>& block, size_t channel) noex
     return peak;
 }
 
+// Parameter lookup with the index resolved once per call site (thread-safe static).
+#define SFX_INDEX(id) ([] { static const int index = ::sfx::ParameterReader::indexOf (id); return index; }())
+
 std::array<float*, 2> pointersOf (juce::dsp::AudioBlock<float>& block) noexcept
 {
     std::array<float*, 2> p {};
@@ -34,7 +37,8 @@ ShobeatsAudioProcessor::ShobeatsAudioProcessor()
                           .withInput ("Input", juce::AudioChannelSet::stereo(), true)
                           .withOutput ("Output", juce::AudioChannelSet::stereo(), true)),
       state (*this, nullptr, stateTag, createParameterLayout()),
-      params (state)
+      params (state),
+      modulation (state)
 {
     presetManager = std::make_unique<PresetManager> (*this);
 }
@@ -63,6 +67,7 @@ bool ShobeatsAudioProcessor::isBusesLayoutSupported (const BusesLayout& layouts)
 void ShobeatsAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
 {
     preparedChannels = std::max (1, std::min (2, getTotalNumOutputChannels()));
+    preparedSampleRate = sampleRate;
     maxChunkSize = std::max (1, samplesPerBlock);
 
     oversampling = std::make_unique<juce::dsp::Oversampling<float>> (
@@ -82,6 +87,10 @@ void ShobeatsAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlo
     reverse.prepare (sampleRate, preparedChannels);
     delay.prepare (sampleRate, preparedChannels);
     reverb.prepare (sampleRate, preparedChannels);
+    pitch.prepare (sampleRate, preparedChannels);
+    equalizer.prepare (sampleRate, preparedChannels);
+    stereoWidth.prepare (sampleRate, preparedChannels);
+    modulation.prepare (sampleRate);
 
     for (auto* g : { &inputGain, &outputGain, &globalMix })
         g->reset (sampleRate, 0.02);
@@ -133,6 +142,10 @@ void ShobeatsAudioProcessor::resetEffects() noexcept
     reverse.reset();
     delay.reset();
     reverb.reset();
+    pitch.reset();
+    equalizer.reset();
+    stereoWidth.reset();
+    modulation.reset();
     for (auto& d : dryDelay)
         d.reset();
 }
@@ -163,9 +176,16 @@ double ShobeatsAudioProcessor::readHostBpm() const
 
 void ShobeatsAudioProcessor::updateDspParameters (double bpm) noexcept
 {
-    const auto& p = params;
+    const auto& params_ = params;
+    struct Reader
+    {
+        const ParameterReader& r;
+        float get (int i) const noexcept { return r.getAt (i); }
+        bool on (int i) const noexcept { return r.getAt (i) > 0.5f; }
+        int choice (int i) const noexcept { return juce::roundToInt (r.getAt (i)); }
+    } p { params_ };
 
-    const dsp::Movement movement { p.get (ParamID::drift), p.get (ParamID::unstable) };
+    const dsp::Movement movement { p.get (SFX_INDEX (ParamID::drift)), p.get (SFX_INDEX (ParamID::unstable)) };
     saturation.setMovement (movement);
     resampler.setMovement (movement);
     tape.setMovement (movement);
@@ -176,88 +196,135 @@ void ShobeatsAudioProcessor::updateDspParameters (double bpm) noexcept
     reverb.setMovement (movement);
 
     dsp::Saturation::Parameters sp;
-    sp.enabled = p.on (ParamID::satEnabled);
-    sp.driveDb = p.get (ParamID::satDrive);
-    sp.tone = p.get (ParamID::satTone);
-    sp.mode = static_cast<dsp::Saturation::Mode> (std::clamp (p.choice (ParamID::satMode), 0, dsp::Saturation::numModes - 1));
-    sp.outputDb = p.get (ParamID::satOutput);
-    sp.mix = p.get (ParamID::satMix);
+    sp.enabled = p.on (SFX_INDEX (ParamID::satEnabled));
+    sp.driveDb = p.get (SFX_INDEX (ParamID::satDrive));
+    sp.tone = p.get (SFX_INDEX (ParamID::satTone));
+    sp.mode = static_cast<dsp::Saturation::Mode> (std::clamp (p.choice (SFX_INDEX (ParamID::satMode)), 0, dsp::Saturation::numModes - 1));
+    sp.outputDb = p.get (SFX_INDEX (ParamID::satOutput));
+    sp.mix = p.get (SFX_INDEX (ParamID::satMix));
+    sp.focusHz = p.get (SFX_INDEX (ParamID::satFreq));
+    sp.focus = p.get (SFX_INDEX (ParamID::satFocus));
+    sp.focusBandwidth = p.get (SFX_INDEX (ParamID::satBandwidth));
     saturation.setParameters (sp);
 
     dsp::Resampler::Parameters rp;
-    rp.enabled = p.on (ParamID::rsEnabled);
-    rp.rateHz = p.get (ParamID::rsRate);
-    rp.bits = p.get (ParamID::rsBits);
-    rp.filterHz = p.get (ParamID::rsFilter);
-    rp.jitter = p.get (ParamID::rsJitter);
-    rp.mix = p.get (ParamID::rsMix);
+    rp.enabled = p.on (SFX_INDEX (ParamID::rsEnabled));
+    rp.rateHz = p.get (SFX_INDEX (ParamID::rsRate));
+    rp.bits = p.get (SFX_INDEX (ParamID::rsBits));
+    rp.filterHz = p.get (SFX_INDEX (ParamID::rsFilter));
+    rp.jitter = p.get (SFX_INDEX (ParamID::rsJitter));
+    rp.mix = p.get (SFX_INDEX (ParamID::rsMix));
+    rp.driveDb = p.get (SFX_INDEX (ParamID::rsDrive));
+    rp.preFilter = p.on (SFX_INDEX (ParamID::rsPreFilter));
     resampler.setParameters (rp);
 
     dsp::Tape::Parameters tp;
-    tp.enabled = p.on (ParamID::tapeEnabled);
-    tp.driveDb = p.get (ParamID::tapeDrive);
-    tp.wow = p.get (ParamID::tapeWow);
-    tp.flutter = p.get (ParamID::tapeFlutter);
-    tp.noise = p.get (ParamID::tapeNoise);
-    tp.age = p.get (ParamID::tapeAge);
-    tp.mix = p.get (ParamID::tapeMix);
+    tp.enabled = p.on (SFX_INDEX (ParamID::tapeEnabled));
+    tp.driveDb = p.get (SFX_INDEX (ParamID::tapeDrive));
+    tp.wow = p.get (SFX_INDEX (ParamID::tapeWow));
+    tp.flutter = p.get (SFX_INDEX (ParamID::tapeFlutter));
+    tp.noise = p.get (SFX_INDEX (ParamID::tapeNoise));
+    tp.age = p.get (SFX_INDEX (ParamID::tapeAge));
+    tp.mix = p.get (SFX_INDEX (ParamID::tapeMix));
+    tp.wowRateHz = p.get (SFX_INDEX (ParamID::tapeWowRate));
+    tp.flutterRateHz = p.get (SFX_INDEX (ParamID::tapeFlutterRate));
+    tp.scrape = p.get (SFX_INDEX (ParamID::tapeScrape));
+    tp.flux = p.get (SFX_INDEX (ParamID::tapeFlux));
+    tp.lowCutHz = p.get (SFX_INDEX (ParamID::tapeLowCut));
     tape.setParameters (tp);
 
     dsp::Chorus::Parameters cp;
-    cp.enabled = p.on (ParamID::chorusEnabled);
-    cp.rateHz = p.get (ParamID::chorusRate);
-    cp.depth = p.get (ParamID::chorusDepth);
-    cp.delayMs = p.get (ParamID::chorusDelay);
-    cp.feedback = p.get (ParamID::chorusFeedback);
-    cp.width = p.get (ParamID::chorusWidth);
-    cp.mix = p.get (ParamID::chorusMix);
+    cp.enabled = p.on (SFX_INDEX (ParamID::chorusEnabled));
+    cp.rateHz = p.get (SFX_INDEX (ParamID::chorusRate));
+    cp.depth = p.get (SFX_INDEX (ParamID::chorusDepth));
+    cp.delayMs = p.get (SFX_INDEX (ParamID::chorusDelay));
+    cp.feedback = p.get (SFX_INDEX (ParamID::chorusFeedback));
+    cp.width = p.get (SFX_INDEX (ParamID::chorusWidth));
+    cp.mix = p.get (SFX_INDEX (ParamID::chorusMix));
+    cp.waveform = static_cast<dsp::Chorus::Waveform> (std::clamp (p.choice (SFX_INDEX (ParamID::chorusWave)), 0, dsp::Chorus::numWaveforms - 1));
+    cp.drive = p.get (SFX_INDEX (ParamID::chorusDrive));
     chorus.setParameters (cp);
 
     dsp::Tremolo::Parameters trp;
-    trp.enabled = p.on (ParamID::tremEnabled);
-    trp.rateHz = p.get (ParamID::tremRate);
-    trp.sync = p.on (ParamID::tremSync);
-    trp.division = p.choice (ParamID::tremDivision);
-    trp.depth = p.get (ParamID::tremDepth);
-    trp.shape = static_cast<dsp::Tremolo::Shape> (std::clamp (p.choice (ParamID::tremShape), 0, dsp::Tremolo::numShapes - 1));
-    trp.stereo = p.get (ParamID::tremStereo);
+    trp.enabled = p.on (SFX_INDEX (ParamID::tremEnabled));
+    trp.rateHz = p.get (SFX_INDEX (ParamID::tremRate));
+    trp.sync = p.on (SFX_INDEX (ParamID::tremSync));
+    trp.division = p.choice (SFX_INDEX (ParamID::tremDivision));
+    trp.depth = p.get (SFX_INDEX (ParamID::tremDepth));
+    trp.shape = static_cast<dsp::Tremolo::Shape> (std::clamp (p.choice (SFX_INDEX (ParamID::tremShape)), 0, dsp::Tremolo::numShapes - 1));
+    trp.stereo = p.get (SFX_INDEX (ParamID::tremStereo));
     tremolo.setParameters (trp, bpm);
 
     dsp::Reverse::Parameters rvp;
-    rvp.enabled = p.on (ParamID::revEnabled);
-    rvp.timeMs = p.get (ParamID::revTime);
-    rvp.sync = p.on (ParamID::revSync);
-    rvp.division = p.choice (ParamID::revDivision);
-    rvp.pitchSemitones = p.get (ParamID::revPitch);
-    rvp.mix = p.get (ParamID::revMix);
+    rvp.enabled = p.on (SFX_INDEX (ParamID::revEnabled));
+    rvp.timeMs = p.get (SFX_INDEX (ParamID::revTime));
+    rvp.sync = p.on (SFX_INDEX (ParamID::revSync));
+    rvp.division = p.choice (SFX_INDEX (ParamID::revDivision));
+    rvp.pitchSemitones = p.get (SFX_INDEX (ParamID::revPitch));
+    rvp.mix = p.get (SFX_INDEX (ParamID::revMix));
+    rvp.feedback = p.get (SFX_INDEX (ParamID::revFeedback));
+    rvp.lowCutHz = p.get (SFX_INDEX (ParamID::revLowCut));
+    rvp.highCutHz = p.get (SFX_INDEX (ParamID::revHighCut));
     reverse.setParameters (rvp, bpm);
 
     dsp::Delay::Parameters dp;
-    dp.enabled = p.on (ParamID::delayEnabled);
-    dp.timeMs = p.get (ParamID::delayTime);
-    dp.sync = p.on (ParamID::delaySync);
-    dp.division = p.choice (ParamID::delayDivision);
-    dp.feedback = p.get (ParamID::delayFeedback);
-    dp.lowCutHz = p.get (ParamID::delayLowCut);
-    dp.highCutHz = p.get (ParamID::delayHighCut);
-    dp.pingPong = p.on (ParamID::delayPingPong);
-    dp.width = p.get (ParamID::delayWidth);
-    dp.mix = p.get (ParamID::delayMix);
+    dp.enabled = p.on (SFX_INDEX (ParamID::delayEnabled));
+    dp.timeMs = p.get (SFX_INDEX (ParamID::delayTime));
+    dp.sync = p.on (SFX_INDEX (ParamID::delaySync));
+    dp.division = p.choice (SFX_INDEX (ParamID::delayDivision));
+    dp.feedback = p.get (SFX_INDEX (ParamID::delayFeedback));
+    dp.lowCutHz = p.get (SFX_INDEX (ParamID::delayLowCut));
+    dp.highCutHz = p.get (SFX_INDEX (ParamID::delayHighCut));
+    dp.pingPong = p.on (SFX_INDEX (ParamID::delayPingPong));
+    dp.width = p.get (SFX_INDEX (ParamID::delayWidth));
+    dp.mix = p.get (SFX_INDEX (ParamID::delayMix));
+    dp.mode = static_cast<dsp::Delay::Mode> (std::clamp (p.choice (SFX_INDEX (ParamID::delayMode)), 0, dsp::Delay::numModes - 1));
+    dp.drive = p.get (SFX_INDEX (ParamID::delayDrive));
+    dp.modDepth = p.get (SFX_INDEX (ParamID::delayMod));
+    dp.modRateHz = p.get (SFX_INDEX (ParamID::delayModRate));
+    dp.freeze = p.on (SFX_INDEX (ParamID::delayFreeze));
     delay.setParameters (dp, bpm);
 
     dsp::Reverb::Parameters rbp;
-    rbp.enabled = p.on (ParamID::reverbEnabled);
-    rbp.size = p.get (ParamID::reverbSize);
-    rbp.decaySeconds = p.get (ParamID::reverbDecay);
-    rbp.damping = p.get (ParamID::reverbDamping);
-    rbp.predelayMs = p.get (ParamID::reverbPredelay);
-    rbp.width = p.get (ParamID::reverbWidth);
-    rbp.mix = p.get (ParamID::reverbMix);
+    rbp.enabled = p.on (SFX_INDEX (ParamID::reverbEnabled));
+    rbp.size = p.get (SFX_INDEX (ParamID::reverbSize));
+    rbp.decaySeconds = p.get (SFX_INDEX (ParamID::reverbDecay));
+    rbp.damping = p.get (SFX_INDEX (ParamID::reverbDamping));
+    rbp.predelayMs = p.get (SFX_INDEX (ParamID::reverbPredelay));
+    rbp.width = p.get (SFX_INDEX (ParamID::reverbWidth));
+    rbp.mix = p.get (SFX_INDEX (ParamID::reverbMix));
+    rbp.mode = static_cast<dsp::Reverb::Mode> (std::clamp (p.choice (SFX_INDEX (ParamID::reverbMode)), 0, dsp::Reverb::numModes - 1));
+    rbp.lowDamping = p.get (SFX_INDEX (ParamID::reverbLowDamp));
+    rbp.modulation = p.get (SFX_INDEX (ParamID::reverbMod));
     reverb.setParameters (rbp);
 
-    inputGain.setTargetValue (juce::Decibels::decibelsToGain (p.get (ParamID::inputGain)));
-    outputGain.setTargetValue (juce::Decibels::decibelsToGain (p.get (ParamID::outputGain)));
-    globalMix.setTargetValue (p.get (ParamID::globalMix));
+    dsp::PitchShifter::Parameters pp;
+    pp.enabled = p.on (SFX_INDEX (ParamID::pitchEnabled));
+    pp.semitones = p.get (SFX_INDEX (ParamID::pitchSemitones));
+    pp.fineCents = p.get (SFX_INDEX (ParamID::pitchFine));
+    pp.mix = p.get (SFX_INDEX (ParamID::pitchMix));
+    pitch.setParameters (pp);
+
+    dsp::Equalizer::Parameters ep;
+    ep.enabled = p.on (SFX_INDEX (ParamID::eqEnabled));
+    ep.lowHz = p.get (SFX_INDEX (ParamID::eqLowFreq));
+    ep.lowGainDb = p.get (SFX_INDEX (ParamID::eqLowGain));
+    ep.midHz = p.get (SFX_INDEX (ParamID::eqMidFreq));
+    ep.midGainDb = p.get (SFX_INDEX (ParamID::eqMidGain));
+    ep.midQ = p.get (SFX_INDEX (ParamID::eqMidQ));
+    ep.highHz = p.get (SFX_INDEX (ParamID::eqHighFreq));
+    ep.highGainDb = p.get (SFX_INDEX (ParamID::eqHighGain));
+    equalizer.setParameters (ep);
+
+    dsp::StereoWidth::Parameters wp;
+    wp.enabled = p.on (SFX_INDEX (ParamID::widthEnabled));
+    wp.width = p.get (SFX_INDEX (ParamID::widthAmount));
+    wp.monoBassHz = p.get (SFX_INDEX (ParamID::widthMonoBass));
+    stereoWidth.setParameters (wp);
+
+    inputGain.setTargetValue (juce::Decibels::decibelsToGain (p.get (SFX_INDEX (ParamID::inputGain))));
+    outputGain.setTargetValue (juce::Decibels::decibelsToGain (p.get (SFX_INDEX (ParamID::outputGain))));
+    globalMix.setTargetValue (p.get (SFX_INDEX (ParamID::globalMix)));
 }
 
 void ShobeatsAudioProcessor::processEffect (EffectId id, juce::dsp::AudioBlock<float>& block) noexcept
@@ -328,10 +395,23 @@ void ShobeatsAudioProcessor::processChunk (juce::dsp::AudioBlock<float> block) n
         }
     }
 
+    // Global pitch (0.8) ahead of the chain, so every pedal processes the shifted signal.
+    {
+        auto ptrs = pointersOf (block);
+        pitch.process (ptrs.data(), numChannels, numSamples);
+    }
+
     // The effect chain, in the active order. Saturation always runs through the
     // oversampler (even when off) so the reported latency never changes.
     for (auto id : activeOrder)
         processEffect (static_cast<EffectId> (id), block);
+
+    // Global EQ and stereo width (0.8) after the chain.
+    {
+        auto ptrs = pointersOf (block);
+        equalizer.process (ptrs.data(), numChannels, numSamples);
+        stereoWidth.process (ptrs.data(), numChannels, numSamples);
+    }
 
     // Global mix, output gain and the transition fade.
     for (int i = 0; i < numSamples; ++i)
@@ -358,6 +438,14 @@ void ShobeatsAudioProcessor::processChunk (juce::dsp::AudioBlock<float> block) n
     }
     for (size_t ch = 0; ch < block.getNumChannels(); ++ch)
         LevelMeters::update (meters.output[ch], blockPeak (block, ch));
+    if (numChannels > 1)
+    {
+        // Smoothed correlation for the width meter (about 300 ms).
+        const auto c = dsp::StereoAnalysis::correlation (block.getChannelPointer (0), block.getChannelPointer (1), numSamples);
+        const auto prev = outputCorrelation.load (std::memory_order_relaxed);
+        const auto k = std::min (1.0f, static_cast<float> (numSamples) / static_cast<float> (preparedSampleRate * 0.3 + 1.0));
+        outputCorrelation.store (prev + k * (c - prev), std::memory_order_relaxed);
+    }
     {
         std::array<const float*, 2> out { block.getChannelPointer (0), block.getChannelPointer (numChannels > 1 ? 1u : 0u) };
         visualFeed.push (out.data(), std::min (numChannels, 2), numSamples);
@@ -391,10 +479,31 @@ void ShobeatsAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juc
     const auto bpm = readHostBpm();
     currentBpm.store (bpm, std::memory_order_relaxed);
     tempoFromHost.store (hostReportsTempo(), std::memory_order_relaxed);
-    updateDspParameters (bpm);
+
+    transport = {};
+    transport.bpm = bpm;
+    if (auto* head = getPlayHead())
+        if (auto position = head->getPosition())
+        {
+            transport.playing = position->getIsPlaying();
+            if (auto ppq = position->getPpqPosition())
+            {
+                transport.hasPpq = true;
+                transport.ppq = *ppq;
+            }
+        }
 
     const auto channels = std::min (buffer.getNumChannels(), preparedChannels);
     juce::dsp::AudioBlock<float> full (buffer.getArrayOfWritePointers(), static_cast<size_t> (channels), static_cast<size_t> (buffer.getNumSamples()));
+
+    if (modulation.isActive (params))
+    {
+        processModulated (full, bpm);
+        return;
+    }
+
+    params.clearOverrides();
+    updateDspParameters (bpm);
 
     // Hosts may exceed the announced block size; process in prepared-size chunks.
     for (size_t start = 0; start < full.getNumSamples(); start += static_cast<size_t> (maxChunkSize))
@@ -402,6 +511,28 @@ void ShobeatsAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juc
         const auto len = std::min (static_cast<size_t> (maxChunkSize), full.getNumSamples() - start);
         processChunk (full.getSubBlock (start, len));
     }
+}
+
+void ShobeatsAudioProcessor::processModulated (juce::dsp::AudioBlock<float> full, double bpm) noexcept
+{
+    // Control-rate modulation: sources and destinations are updated every
+    // ModulationEngine::controlInterval samples; each effect's own smoothing removes the steps.
+    const auto step = static_cast<size_t> (std::min (maxChunkSize, ModulationEngine::controlInterval));
+    const auto samplesToBeats = bpm / 60.0 / preparedSampleRate;
+    for (size_t start = 0; start < full.getNumSamples(); start += step)
+    {
+        const auto len = std::min (step, full.getNumSamples() - start);
+        auto sub = full.getSubBlock (start, len);
+        std::array<const float*, 2> in { sub.getChannelPointer (0), sub.getChannelPointer (sub.getNumChannels() > 1 ? 1u : 0u) };
+
+        auto t = transport;
+        t.ppq += static_cast<double> (start) * samplesToBeats;
+        params.clearOverrides();
+        modulation.process (params, in.data(), static_cast<int> (std::min<size_t> (2, sub.getNumChannels())), static_cast<int> (len), t);
+        updateDspParameters (bpm);
+        processChunk (sub);
+    }
+    params.clearOverrides();
 }
 
 void ShobeatsAudioProcessor::processBlockBypassed (juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)

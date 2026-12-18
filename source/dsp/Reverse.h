@@ -23,7 +23,16 @@ public:
         float pitchSemitones = 0.0f;
         float mix = 0.5f;
         bool enabled = true;
+
+        // Added in 0.8. The defaults reproduce the earlier sound exactly:
+        float feedback = 0.0f;      // 0..maxFeedback: reversed output fed back into the buffer
+        float lowCutHz = 20.0f;     // wet high-pass; at 20 Hz the filter is bypassed
+        float highCutHz = 20000.0f; // wet low-pass;  at 20 kHz the filter is bypassed
     };
+
+    static constexpr float maxFeedback = 0.9f;
+    static constexpr float minLowCutHz = 20.0f, maxLowCutHz = 2000.0f;
+    static constexpr float minHighCutHz = 1000.0f, maxHighCutHz = 20000.0f;
 
     void prepare (double sampleRate, int numChannels);
     void reset() noexcept;
@@ -57,7 +66,11 @@ private:
     std::array<DelayLine, maxChannels> buffers;
     std::array<Head, numHeads> heads {};
     float targetSegment = 1.0f, targetRate = 1.0f;
-    Smoother mix;
+    Smoother mix, feedback, lowCutHz, highCutHz;
+    std::array<Svf, maxChannels> lowCut, highCut;
+    std::array<float, maxChannels> lastWet {};
+    bool lowCutOn = false, highCutOn = false;
+    static constexpr int coefficientInterval = 32;
     Movement movement;
     Noise noise { 0x4e7e45u };
 };

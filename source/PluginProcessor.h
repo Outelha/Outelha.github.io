@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ChainOrder.h"
+#include "ModulationEngine.h"
 #include "Parameters.h"
 #include "VisualFeed.h"
 #include "presets/PresetManager.h"
@@ -12,6 +13,7 @@
 #include "dsp/Saturation.h"
 #include "dsp/Tape.h"
 #include "dsp/Tremolo.h"
+#include "dsp/Utility.h"
 
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_dsp/juce_dsp.h>
@@ -75,6 +77,9 @@ public:
     ChainOrder& getChainOrder() noexcept { return chainOrder; }
     LevelMeters& getMeters() noexcept { return meters; }
     const VisualFeed& getVisualFeed() const noexcept { return visualFeed; }
+    const ModulationEngine& getModulation() const noexcept { return modulation; }
+    // Output stereo correlation (+1 mono .. -1 out of phase), updated every block.
+    float getOutputCorrelation() const noexcept { return outputCorrelation.load (std::memory_order_relaxed); }
     double getCurrentBpm() const noexcept { return currentBpm.load (std::memory_order_relaxed); }
     // True when the tempo comes from the host's transport (not the 120 BPM fallback).
     bool isTempoFromHost() const noexcept { return tempoFromHost.load (std::memory_order_relaxed); }
@@ -101,6 +106,7 @@ public:
 private:
     void updateDspParameters (double bpm) noexcept;
     void processChunk (juce::dsp::AudioBlock<float> block) noexcept;
+    void processModulated (juce::dsp::AudioBlock<float> block, double bpm) noexcept;
     void processEffect (EffectId id, juce::dsp::AudioBlock<float>& block) noexcept;
     double readHostBpm() const;
     bool hostReportsTempo() const;
@@ -117,6 +123,12 @@ private:
     dsp::Reverse reverse;
     dsp::Delay delay;
     dsp::Reverb reverb;
+    dsp::PitchShifter pitch;
+    dsp::Equalizer equalizer;
+    dsp::StereoWidth stereoWidth;
+    ModulationEngine modulation;
+    ModulationEngine::Transport transport;
+    std::atomic<float> outputCorrelation { 1.0f };
 
     // True once prepareToPlay() has allocated every DSP resource. Hosts may call process()
     // before that (FL Studio does: see juce_audio_plugin_client_VST3.cpp); until then
@@ -126,6 +138,7 @@ private:
     std::unique_ptr<juce::dsp::Oversampling<float>> oversampling;
     int maxChunkSize = 512;
     int preparedChannels = 0;
+    double preparedSampleRate = 44100.0;
 
     juce::SmoothedValue<float> inputGain, outputGain, globalMix;
 

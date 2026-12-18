@@ -23,7 +23,12 @@ public:
         float jitter = 0.0f;     // 0..1 random variation of the sample clock
         float mix = 1.0f;
         bool enabled = true;
+
+        // Added in 0.8. Defaults reproduce the earlier sound exactly.
+        float driveDb = 0.0f;   // soft-clipped gain into the converter (level-compensated)
+        bool preFilter = false; // anti-alias low-pass at 0.45 x the target rate before sampling (cleaner, less aliasing)
     };
+    static constexpr float maxDriveDb = 24.0f;
 
     void prepare (double sampleRate, int numChannels);
     void reset() noexcept;
@@ -47,9 +52,11 @@ private:
     float clockIncrement = 1.0f;
     std::array<float, maxChannels> held {};
     std::array<Svf, maxChannels> filters;
+    std::array<Svf, maxChannels> antiAlias;
+    bool preFilterOn = false;
     Noise noise { 0x51f15eedu };
 
-    Smoother rate, bits, filterHz, jitter, mix, drift, instability;
+    Smoother rate, bits, filterHz, jitter, mix, drift, instability, drive;
     RandomDrift clockWander;
 };
 } // namespace sfx::dsp

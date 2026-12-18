@@ -53,7 +53,9 @@ add_library(shobeats_dsp STATIC
     source/dsp/Tremolo.cpp
     source/dsp/Reverse.cpp
     source/dsp/Delay.cpp
-    source/dsp/Reverb.cpp)
+    source/dsp/Reverb.cpp
+    source/dsp/Utility.cpp
+    source/dsp/Modulation.cpp)
 target_include_directories(shobeats_dsp PUBLIC source)
 target_compile_features(shobeats_dsp PUBLIC cxx_std_20)
 set_target_properties(shobeats_dsp PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -121,6 +123,7 @@ set_target_properties(ShobeatsAssets PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 target_sources(${PRODUCT_NAME} PRIVATE
     source/Parameters.cpp
+    source/ModulationEngine.cpp
     source/presets/Preset.cpp
     source/presets/PresetManager.cpp
     source/presets/Generator.cpp
@@ -171,6 +174,7 @@ if(SHOBEATS_BUILD_LIFECYCLE_HOST)
 endif()
 add_subdirectory(tools/preset_import)
 add_subdirectory(tools/sound_lab)
+add_subdirectory(tools/compat_render)
 
 # ---------------------------------------------------------------------------
 # Tests
