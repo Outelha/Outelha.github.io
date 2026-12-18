@@ -244,8 +244,10 @@ void StereoWidth::process (float* const* channels, int numChannels, int numSampl
         const auto l = channels[0][i], r = channels[1][i];
         const auto mid = 0.5f * (l + r);
         auto side = 0.5f * (l - r);
+        // Mono bass: a true 12 dB/oct high-pass on the side signal. (Subtracting a low-pass
+        // output would leave a phase residue near the split: only about -9 dB an octave below.)
         if (monoBassOn)
-            side -= e * sideSplit.lowpass (side);
+            side += e * (sideSplit.highpass (side) - side);
         side *= w;
         const auto trim = w > 1.0f ? std::pow (2.0f / (1.0f + w * w), 0.35f) : 1.0f;
         channels[0][i] = (mid + side) * trim;

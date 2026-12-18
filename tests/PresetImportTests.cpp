@@ -119,7 +119,8 @@ juce::File makeArchive (const juce::File& dir)
 TEST_CASE_METHOD (Fixture, "Import: TONEFLX preset maps values, order, creator and category", "[import]")
 {
     const auto r = PresetImporter::convert (toneflxPreset, "Presets/3. BASIC FX/DELAY (ECHOTEST)/! @tester - Dotted Echo.fwd");
-    REQUIRE (r.status == PresetImporter::Status::partial); // the pitch shift cannot be reproduced
+    // 0.7 reported the pitch shift as missing; 0.8 reproduces it with the Pitch module.
+    REQUIRE (r.status == PresetImporter::Status::converted);
     const auto& p = r.preset;
 
     CHECK (p.name == "Dotted Echo");
@@ -151,7 +152,9 @@ TEST_CASE_METHOD (Fixture, "Import: TONEFLX preset maps values, order, creator a
     CHECK (std::abs (num (p, sfx::ParamID::outputGain) - 1.5) < 1.0e-6);
     CHECK (std::abs (num (p, sfx::ParamID::drift) - 0.2) < 1.0e-6);
 
-    CHECK (hasNote (p, "Missing: Pitch shift"));
+    CHECK (static_cast<bool> (p.params[sfx::ParamID::pitchEnabled]));
+    CHECK (std::abs (num (p, sfx::ParamID::pitchSemitones) + 4.0) < 1.0e-6);
+    CHECK (hasNote (p, "Approx: Pitch"));
     CHECK (hasNote (p, "Approx: Distortion: character mode"));
 }
 

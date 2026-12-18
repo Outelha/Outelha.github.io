@@ -78,6 +78,7 @@ public:
     LevelMeters& getMeters() noexcept { return meters; }
     const VisualFeed& getVisualFeed() const noexcept { return visualFeed; }
     const ModulationEngine& getModulation() const noexcept { return modulation; }
+    const ParameterReader& getParameterReader() const noexcept { return params; }
     // Output stereo correlation (+1 mono .. -1 out of phase), updated every block.
     float getOutputCorrelation() const noexcept { return outputCorrelation.load (std::memory_order_relaxed); }
     double getCurrentBpm() const noexcept { return currentBpm.load (std::memory_order_relaxed); }

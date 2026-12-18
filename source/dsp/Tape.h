@@ -34,7 +34,7 @@ public:
         float lowCutHz = 20.0f;      // playback-head low cut; 20 Hz = off
     };
 
-    static constexpr float minWowRateHz = 0.1f, maxWowRateHz = 4.0f;
+    static constexpr float minWowRateHz = 0.01f, maxWowRateHz = 4.0f;
     static constexpr float minFlutterRateHz = 2.0f, maxFlutterRateHz = 20.0f;
     static constexpr float maxScrapeMs = 0.08f;
     static constexpr float minLowCutHz = 20.0f, maxLowCutHz = 500.0f;

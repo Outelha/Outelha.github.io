@@ -203,7 +203,7 @@ struct ModTarget
     const char* paramId;
     const char* name;
 };
-inline constexpr std::array<ModTarget, 37> modTargets { {
+inline constexpr std::array<ModTarget, 40> modTargets { {
     { "", "None" },
     { "satDrive", "Sat Drive" }, { "satTone", "Sat Tone" }, { "satFreq", "Sat Focus Freq" }, { "satMix", "Sat Mix" },
     { "rsRate", "Rs Rate" }, { "rsBits", "Rs Bits" }, { "rsFilter", "Rs Filter" }, { "rsMix", "Rs Mix" },
@@ -216,6 +216,7 @@ inline constexpr std::array<ModTarget, 37> modTargets { {
     { "reverbSize", "Reverb Size" }, { "reverbDamping", "Reverb Damping" }, { "reverbWidth", "Reverb Width" }, { "reverbMix", "Reverb Mix" },
     { "eqLowGain", "EQ Low" }, { "eqMidGain", "EQ Mid" }, { "eqMidFreq", "EQ Mid Freq" }, { "eqHighGain", "EQ High" },
     { "widthAmount", "Width" }, { "pitchMix", "Pitch Mix" }, { "globalMix", "Global Mix" },
+    { "rsDrive", "Rs Drive" }, { "delayDrive", "Delay Drive" }, { "chorusDrive", "Chorus Analog" },
 } };
 
 const char* modSourceId (int slot); // slot 0-based

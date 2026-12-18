@@ -1,8 +1,12 @@
 #include "PresetImporter.h"
 
 #include "dsp/DspCommon.h"
+#include "dsp/Resampler.h"
+#include "dsp/Reverse.h"
 #include "dsp/Saturation.h"
+#include "dsp/Tape.h"
 
+#include <cstring>
 #include <map>
 
 namespace sfx
@@ -211,6 +215,31 @@ String moduleToKey (const String& module)
 }
 
 bool differs (double a, double b, double tolerance = 1.0e-3) { return std::abs (a - b) > tolerance; }
+
+// Source modulation destination ("Delay_Mix") -> index in modTargets, or 0 when none fits.
+int modTargetForSource (const String& sourceParam)
+{
+    static const std::map<String, const char*> table {
+        { "Distortion_Drive", ParamID::satDrive }, { "Distortion_Mix", ParamID::satMix }, { "Distortion_Tone", ParamID::satTone },
+        { "Distortion_Frequency", ParamID::satFreq },
+        { "Resampler_SampleRate", ParamID::rsRate }, { "Resampler_Drive", ParamID::rsDrive },
+        { "Chorus_Mix", ParamID::chorusMix }, { "Chorus_Rate", ParamID::chorusRate }, { "Chorus_Depth", ParamID::chorusDepth },
+        { "Chorus_Saturation", ParamID::chorusDrive },
+        { "Modulation_Depth", ParamID::tremDepth }, { "Modulation_Rate", ParamID::tremRate },
+        { "ReverseDelay_Mix", ParamID::revMix }, { "ReverseDelay_Feedback", ParamID::revFeedback }, { "ReverseDelay_Pitch", ParamID::revPitch },
+        { "Delay_Mix", ParamID::delayMix }, { "Delay_Feedback", ParamID::delayFeedback }, { "Delay_Time", ParamID::delayTime },
+        { "Delay_HPF", ParamID::delayLowCut }, { "Delay_LPF", ParamID::delayHighCut }, { "Delay_Saturation", ParamID::delayDrive },
+        { "Reverb_Mix", ParamID::reverbMix }, { "Reverb_Size", ParamID::reverbSize },
+        { "Width_Width", ParamID::widthAmount },
+    };
+    const auto it = table.find (sourceParam);
+    if (it == table.end())
+        return 0;
+    for (size_t t = 1; t < modTargets.size(); ++t)
+        if (std::strcmp (modTargets[t].paramId, it->second) == 0)
+            return static_cast<int> (t);
+    return 0;
+}
 } // namespace
 
 //==============================================================================
@@ -333,8 +362,17 @@ PresetImporter::Result PresetImporter::convert (const String& xmlText, const Str
             p.set (ParamID::satMix, juce::jlimit (0.0, 1.0, s.get ("Distortion_Mix")));
             p.set (ParamID::satMode, s.get ("Distortion_Mode") >= 0.5 ? "Hard" : "Soft");
             approx.add ("Distortion: character mode mapped to " + String (s.get ("Distortion_Mode") >= 0.5 ? "Hard" : "Soft") + " (source modes differ)");
+            // 0.8: the source frequency control centres the distortion on a band. SHOBEATS
+            // Focus does that (pre-emphasis / exact de-emphasis around the shaper). The source
+            // curve is not published, so a moderate focus amount is used.
             if (differs (s.get ("Distortion_Frequency"), 500.0, 1.0))
-                missing.add ("Distortion: frequency control (" + String (juce::roundToInt (s.get ("Distortion_Frequency"))) + " Hz) has no equivalent");
+            {
+                const auto hz = s.get ("Distortion_Frequency");
+                p.set (ParamID::satFreq, juce::jlimit ((double) dsp::Saturation::minFocusHz, (double) dsp::Saturation::maxFocusHz, hz));
+                p.set (ParamID::satFocus, 0.5);
+                approx.add ("Distortion: frequency " + String (juce::roundToInt (hz)) + " Hz mapped to Saturation Focus at 50 % (source curve not published)"
+                            + (hz < dsp::Saturation::minFocusHz || hz > dsp::Saturation::maxFocusHz ? String (", clamped to the 80 Hz - 8 kHz range") : String()));
+            }
             movement ("Distortion");
         }
         else if (module == "Resampler")
@@ -347,10 +385,17 @@ PresetImporter::Result PresetImporter::convert (const String& xmlText, const Str
             p.set (ParamID::rsJitter, juce::jlimit (0.0, 1.0, s.get ("Resampler_Jitter")));
             p.set (ParamID::rsFilter, s.get ("Resampler_PostFilter") >= 0.5 ? juce::jlimit (200.0, 20000.0, 0.45 * rate) : 20000.0);
             p.set (ParamID::rsMix, 1.0);
-            if (differs (s.get ("Resampler_Drive"), 1.0, 0.05))
-                missing.add ("Resampler: drive (" + String (s.get ("Resampler_Drive"), 2) + ") has no equivalent");
-            if (s.get ("Resampler_PreFilter") >= 0.5)
-                approx.add ("Resampler: anti-alias pre-filter not available (more aliasing)");
+            // Drive is a linear gain factor like Distortion_Drive (1.0 = unity) -> dB.
+            const auto rsDrive = s.get ("Resampler_Drive");
+            if (rsDrive > 1.0 + 0.05)
+            {
+                const auto db = 20.0 * std::log10 (rsDrive);
+                p.set (ParamID::rsDrive, juce::jlimit (0.0, (double) dsp::Resampler::maxDriveDb, db));
+                approx.add ("Resampler: drive " + String (rsDrive, 2) + "x mapped to " + String (db, 1) + " dB (source curve not published)");
+            }
+            else if (rsDrive < 1.0 - 0.05)
+                approx.add ("Resampler: drive below unity (" + String (rsDrive, 2) + ") treated as unity");
+            p.set (ParamID::rsPreFilter, s.get ("Resampler_PreFilter") >= 0.5);
             movement ("Resampler");
         }
         else if (module == "Tape")
@@ -373,11 +418,19 @@ PresetImporter::Result PresetImporter::convert (const String& xmlText, const Str
             p.set (ParamID::tapeDrive, 0.0);
             p.set (ParamID::tapeMix, 1.0);
             approx.add ("Tape: wow/flutter depth, noise and age scaled approximately (source units differ)");
-            if (s.get ("Tape_Flux") > 0.01 || s.get ("Tape_ScrapeLevel") > 0.01)
-                missing.add ("Tape: flux / scrape character has no equivalent");
-            if (s.get ("Tape_HPF") > 30.0)
-                missing.add ("Tape: low-cut filter (" + String (juce::roundToInt (s.get ("Tape_HPF"))) + " Hz) has no equivalent");
-            approx.add ("Tape: wow and flutter rates are fixed in SHOBEATS");
+            const auto flux = juce::jlimit (0.0, 1.0, s.get ("Tape_Flux"));
+            const auto scrape = juce::jlimit (0.0, 1.0, s.get ("Tape_ScrapeLevel") / 0.6); // archive maximum is 0.585
+            p.set (ParamID::tapeFlux, flux);
+            p.set (ParamID::tapeScrape, scrape);
+            if (flux > 0.01 || scrape > 0.01)
+                approx.add ("Tape: flux / scrape depth scaled approximately (source units differ)");
+            const auto hpf = s.get ("Tape_HPF");
+            p.set (ParamID::tapeLowCut, juce::jlimit ((double) dsp::Tape::minLowCutHz, (double) dsp::Tape::maxLowCutHz, hpf));
+            if (hpf > dsp::Tape::maxLowCutHz)
+                approx.add ("Tape: low-cut " + String (juce::roundToInt (hpf)) + " Hz lowered to the 500 Hz maximum");
+            const auto wowHz = s.get ("Tape_WowRate"), flutterHz = s.get ("Tape_FlutterRate");
+            p.set (ParamID::tapeWowRate, juce::jlimit ((double) dsp::Tape::minWowRateHz, (double) dsp::Tape::maxWowRateHz, wowHz));
+            p.set (ParamID::tapeFlutterRate, juce::jlimit ((double) dsp::Tape::minFlutterRateHz, (double) dsp::Tape::maxFlutterRateHz, flutterHz));
             movement ("Tape");
         }
         else if (module == "Chorus")
@@ -389,12 +442,20 @@ PresetImporter::Result PresetImporter::convert (const String& xmlText, const Str
             p.set (ParamID::chorusWidth, s.get ("Chorus_Stereo") >= 0.5 ? juce::jlimit (0.0, 1.0, s.get ("Chorus_Width") > 0.0 ? s.get ("Chorus_Width") : 1.0) : 0.0);
             if (rate < 0.05)
                 approx.add ("Chorus: rate below 0.05 Hz raised to 0.05 Hz");
-            if (s.get ("Chorus_Saturation") > 3.5)
-                missing.add ("Chorus: saturation (" + String (s.get ("Chorus_Saturation"), 1) + ") has no equivalent");
+            // Saturation 0..18 with 3.0 as the untouched value -> Analog drive 0..1.
+            const auto chorusSat = s.get ("Chorus_Saturation");
+            if (chorusSat > 3.5)
+            {
+                p.set (ParamID::chorusDrive, juce::jlimit (0.0, 1.0, (chorusSat - 3.0) / 15.0));
+                approx.add ("Chorus: saturation " + String (chorusSat, 1) + " mapped to Analog drive (source curve not published)");
+            }
             if (s.get ("Chorus_Clock") > 0.01)
                 missing.add ("Chorus: clock/character control has no equivalent");
             if (s.get ("Chorus_Waveform") >= 0.5)
-                approx.add ("Chorus: alternative LFO waveform not available (sine used)");
+            {
+                p.set (ParamID::chorusWave, "Triangle");
+                approx.add ("Chorus: source waveform 1 assumed to be a triangle");
+            }
         }
         else if (module == "Modulation")
         {
@@ -417,10 +478,17 @@ PresetImporter::Result PresetImporter::convert (const String& xmlText, const Str
             const bool pitchOn = s.get ("ReverseDelay_PitchActive") >= 0.5;
             p.set (ParamID::revPitch, pitchOn ? juce::jlimit (-12.0, 12.0, s.get ("ReverseDelay_Pitch")) : 0.0);
             p.set (ParamID::revMix, juce::jlimit (0.0, 1.0, s.get ("ReverseDelay_Mix")));
-            if (s.get ("ReverseDelay_Feedback") > 0.05)
-                missing.add ("Reverse: feedback (" + String (juce::roundToInt (100.0 * s.get ("ReverseDelay_Feedback"))) + " %) has no equivalent");
-            if (s.get ("ReverseDelay_HPF") > 20.0 || s.get ("ReverseDelay_LPF") < 9000.0)
-                missing.add ("Reverse: filters have no equivalent");
+            const auto revFb = s.get ("ReverseDelay_Feedback");
+            p.set (ParamID::revFeedback, juce::jlimit (0.0, (double) dsp::Reverse::maxFeedback, revFb));
+            if (revFb > dsp::Reverse::maxFeedback + 1.0e-3)
+                approx.add ("Reverse: feedback " + String (juce::roundToInt (100.0 * revFb)) + " % limited to 90 % (safe level)");
+            const auto revHpf = s.get ("ReverseDelay_HPF"), revLpf = s.get ("ReverseDelay_LPF");
+            p.set (ParamID::revLowCut, juce::jlimit ((double) dsp::Reverse::minLowCutHz, (double) dsp::Reverse::maxLowCutHz, revHpf));
+            // The source's untouched high cut is 9999.999 Hz; anything at or above it is "open".
+            p.set (ParamID::revHighCut, revLpf >= 9999.0 ? (double) dsp::Reverse::maxHighCutHz
+                                                          : juce::jlimit ((double) dsp::Reverse::minHighCutHz, (double) dsp::Reverse::maxHighCutHz, revLpf));
+            if (revLpf < dsp::Reverse::minHighCutHz)
+                approx.add ("Reverse: high-cut " + String (juce::roundToInt (revLpf)) + " Hz raised to the 1 kHz minimum");
             if (s.get ("ReverseDelay_Type") >= 0.5)
                 missing.add ("Reverse: alternative reverse type not available");
         }
@@ -448,16 +516,34 @@ PresetImporter::Result PresetImporter::convert (const String& xmlText, const Str
                 approx.add ("Delay: high-cut " + String (juce::roundToInt (lpf)) + " Hz raised to the 1 kHz minimum");
             p.set (ParamID::delayMix, juce::jlimit (0.0, 1.0, s.get ("Delay_Mix")));
             p.set (ParamID::delayPingPong, false);
-            if (s.get ("Delay_Type") >= 0.5)
-                missing.add ("Delay: alternative delay type not available (standard stereo delay used)");
-            if (s.get ("Delay_Freeze") >= 0.5)
-                missing.add ("Delay: freeze has no equivalent");
-            if (s.get ("Delay_ModDepth") > 0.01)
-                missing.add ("Delay: time modulation has no equivalent");
-            if (s.get ("Delay_Saturation") > 3.5)
-                missing.add ("Delay: feedback saturation (" + String (s.get ("Delay_Saturation"), 1) + ") has no equivalent");
-            if (s.get ("Delay_Clock") > 0.01)
-                missing.add ("Delay: clock/character control has no equivalent");
+            // The source has two delay types and a continuous clock/character control; their
+            // exact behaviour is not published. Type 1 -> Tape character, clock > 0 on type 0
+            // -> Analog character (darker, bucket-brigade style repeats).
+            const bool altType = s.get ("Delay_Type") >= 0.5;
+            const auto clock = s.get ("Delay_Clock");
+            if (altType)
+            {
+                p.set (ParamID::delayMode, "Tape");
+                approx.add ("Delay: source type 1 approximated by the Tape character");
+            }
+            else if (clock > 0.01)
+            {
+                p.set (ParamID::delayMode, "Analog");
+                approx.add ("Delay: clock/character " + String (juce::roundToInt (100.0 * clock)) + " % approximated by the Analog character");
+            }
+            if (altType && clock > 0.01)
+                missing.add ("Delay: clock/character control has no equivalent on the Tape character");
+            p.set (ParamID::delayFreeze, s.get ("Delay_Freeze") >= 0.5);
+            const auto modDepth = juce::jlimit (0.0, 1.0, s.get ("Delay_ModDepth"));
+            p.set (ParamID::delayMod, modDepth);
+            if (modDepth > 0.01)
+                approx.add ("Delay: time modulation depth/rate approximated (source units differ, 0.5 Hz rate used)");
+            const auto delaySat = s.get ("Delay_Saturation");
+            if (delaySat > 3.5)
+            {
+                p.set (ParamID::delayDrive, juce::jlimit (0.0, 1.0, (delaySat - 3.0) / 15.0));
+                approx.add ("Delay: feedback saturation " + String (delaySat, 1) + " mapped to Drive (source curve not published)");
+            }
             movement ("Delay");
         }
         else if (module == "Reverb")
@@ -473,11 +559,18 @@ PresetImporter::Result PresetImporter::convert (const String& xmlText, const Str
             const auto damp = juce::jlimit (1200.0, 18000.0, s.get ("Reverb_HighDamp"));
             p.set (ParamID::reverbDamping, juce::jlimit (0.0, 1.0, std::log (damp / 18000.0) / std::log (1200.0 / 18000.0)));
             static const char* types[] = { "room", "plate", "hall" };
-            approx.add ("Reverb: " + String (types[juce::jlimit (0, 2, juce::roundToInt (s.get ("Reverb_Type")))]) + " type approximated by the SHOBEATS reverb");
-            if (s.get ("Reverb_LowDamp") > 20.0)
-                missing.add ("Reverb: low-frequency damping has no equivalent");
-            if (s.get ("Reverb_ModDepth") > 0.01)
-                approx.add ("Reverb: modulation depth not mapped (SHOBEATS reverb uses fixed modulation plus Drift)");
+            static const char* modes[] = { "Room", "Plate", "Classic" };
+            const auto type = juce::jlimit (0, 2, juce::roundToInt (s.get ("Reverb_Type")));
+            p.set (ParamID::reverbMode, modes[type]);
+            approx.add ("Reverb: " + String (types[type]) + " type approximated by the SHOBEATS " + String (modes[type]) + " character");
+            // Low damping is a cutoff (10 Hz = off .. 500 Hz) -> amount on a log scale.
+            const auto lowDamp = s.get ("Reverb_LowDamp");
+            if (lowDamp > 20.0)
+            {
+                p.set (ParamID::reverbLowDamp, juce::jlimit (0.0, 1.0, std::log (lowDamp / 20.0) / std::log (500.0 / 20.0)));
+                approx.add ("Reverb: low damping " + String (juce::roundToInt (lowDamp)) + " Hz approximated (SHOBEATS splits at 250 Hz)");
+            }
+            p.set (ParamID::reverbMod, juce::jlimit (0.0, 1.0, s.get ("Reverb_ModDepth")));
             if (s.get ("Reverb_Saturation") > 0.5)
                 missing.add ("Reverb: saturation has no equivalent");
             if (differs (s.get ("Reverb_Blend"), 0.5, 0.05))
@@ -501,28 +594,100 @@ PresetImporter::Result PresetImporter::convert (const String& xmlText, const Str
             approx.add ("Output gain limited to +6 dB (safe level)");
     }
     if (differs (s.get ("Pitch_Semitones"), 0.0, 0.01) || differs (s.get ("Pitch_Cents"), 0.0, 0.5))
-        missing.add ("Pitch shift (" + String (s.get ("Pitch_Semitones"), 1) + " st) has no equivalent - the preset will not be transposed");
+    {
+        // Fractional semitones go into the fine control (cents).
+        const auto st = s.get ("Pitch_Semitones");
+        const auto whole = std::trunc (st);
+        p.set (ParamID::pitchEnabled, true);
+        p.set (ParamID::pitchSemitones, juce::jlimit (-24.0, 24.0, whole));
+        p.set (ParamID::pitchFine, juce::jlimit (-100.0, 100.0, (st - whole) * 100.0 + s.get ("Pitch_Cents")));
+        p.set (ParamID::pitchMix, 1.0);
+        approx.add ("Pitch: " + String (st, 2) + " st reproduced by the SHOBEATS granular shifter (character differs)");
+    }
     if (s.get ("Shifter_Active") >= 0.5)
         missing.add ("Shifter module has no equivalent");
     if (s.get ("EQ_Active") >= 0.5
         && (differs (s.get ("EQ_LowGain"), 0.0, 0.1) || differs (s.get ("EQ_MidGain"), 0.0, 0.1) || differs (s.get ("EQ_HighGain"), 0.0, 0.1)))
-        missing.add ("EQ has no equivalent");
-    if (differs (s.get ("Width_Width"), 1.0, 0.02))
-        missing.add ("Stereo width module (" + String (juce::roundToInt (100.0 * s.get ("Width_Width"))) + " %) has no equivalent");
+    {
+        p.set (ParamID::eqEnabled, true);
+        p.set (ParamID::eqLowFreq, juce::jlimit (30.0, 500.0, s.has ("EQ_LowFrequency") ? s.get ("EQ_LowFrequency") : 250.0));
+        p.set (ParamID::eqMidFreq, juce::jlimit (150.0, 8000.0, s.has ("EQ_MidFrequency") ? s.get ("EQ_MidFrequency") : 2000.0));
+        p.set (ParamID::eqHighFreq, juce::jlimit (1500.0, 16000.0, s.has ("EQ_HighFrequency") ? s.get ("EQ_HighFrequency") : 8000.0));
+        p.set (ParamID::eqLowGain, juce::jlimit (-15.0, 15.0, s.get ("EQ_LowGain")));
+        p.set (ParamID::eqMidGain, juce::jlimit (-15.0, 15.0, s.get ("EQ_MidGain")));
+        p.set (ParamID::eqHighGain, juce::jlimit (-15.0, 15.0, s.get ("EQ_HighGain")));
+        approx.add ("EQ: band frequencies and gains mapped; filter shapes and mid Q are not stored in the file (shelf/peak with Q 0.9 used)");
+    }
+    {
+        const auto width = s.get ("Width_Width");
+        if (differs (width, 1.0, 0.02))
+        {
+            p.set (ParamID::widthEnabled, true);
+            p.set (ParamID::widthAmount, juce::jlimit (0.0, 2.0, width));
+        }
+    }
+    // ---- LFOs and modulation matrix: ModMatrix_MOD<n>_Core0_<Module>_<Param> = amount.
+    int nextSlot = 0;
+    std::array<bool, 2> lfoUsed {};
     for (const auto& [key, value] : s.values)
     {
         if (key.startsWith ("ModMatrix_") && std::abs (value) > 1.0e-3)
         {
             const auto lfo = key.fromFirstOccurrenceOf ("ModMatrix_", false, false).upToFirstOccurrenceOf ("_", false, false);
-            if (s.get (lfo + "_Active") >= 0.5)
+            const auto lfoIndex = lfo == "MOD1" ? 0 : lfo == "MOD2" ? 1 : -1;
+            if (s.get (lfo + "_Active") < 0.5)
+                continue;
+            const auto target = key.fromFirstOccurrenceOf ("_Core0_", false, false);
+            const auto destination = modTargetForSource (target);
+            if (lfoIndex < 0 || destination <= 0)
             {
-                missing.addIfNotAlreadyThere ("LFO modulation matrix (" + lfo + ") has no equivalent");
+                missing.addIfNotAlreadyThere ("Modulation of " + target + " (" + lfo + ") has no equivalent destination");
+                continue;
             }
+            if (nextSlot >= numModSlots)
+            {
+                missing.addIfNotAlreadyThere ("More than " + String (numModSlots) + " modulation routings - the rest are dropped");
+                continue;
+            }
+            p.set (modSourceId (nextSlot), modSourceNames[static_cast<size_t> (1 + lfoIndex)]);
+            p.set (modTargetId (nextSlot), modTargets[static_cast<size_t> (destination)].name);
+            p.set (modAmountId (nextSlot), juce::jlimit (-1.0, 1.0, value));
+            ++nextSlot;
+            lfoUsed[static_cast<size_t> (lfoIndex)] = true;
         }
         if (key.startsWith ("Mixer_") && key != "Mixer_Active" && differs (value, 0.0, 0.01))
             missing.addIfNotAlreadyThere ("Internal mixer levels/sends have no equivalent");
         if (key.startsWith ("Macro") && ! key.contains ("Target") && differs (value, 0.0, 1.0e-3))
             missing.addIfNotAlreadyThere ("Macro control has no equivalent");
+    }
+
+    for (int l = 0; l < 2; ++l)
+    {
+        if (! lfoUsed[static_cast<size_t> (l)])
+            continue;
+        const String src = l == 0 ? "MOD1" : "MOD2";
+        const auto* shapeId = l == 0 ? ParamID::lfo1Shape : ParamID::lfo2Shape;
+        const auto* rateId = l == 0 ? ParamID::lfo1Rate : ParamID::lfo2Rate;
+        const auto* syncId = l == 0 ? ParamID::lfo1Sync : ParamID::lfo2Sync;
+        const auto* divId = l == 0 ? ParamID::lfo1Division : ParamID::lfo2Division;
+        // Source shape indices 0..5; the names are not stored in the file. Assumed order:
+        // sine, triangle, saw up, square, random, smooth random.
+        static const char* shapes[] = { "Sine", "Triangle", "Saw Up", "Square", "Random", "Smooth Random" };
+        const auto shape = juce::jlimit (0, 5, juce::roundToInt (s.get (src + "_Shape")));
+        p.set (shapeId, shapes[shape]);
+        const bool sync = s.has (src + "_Sync") ? s.get (src + "_Sync") >= 0.5 : true;
+        p.set (syncId, sync);
+        p.set (rateId, juce::jlimit (0.01, 20.0, s.has (src + "_Rate") ? s.get (src + "_Rate") : 0.5));
+        if (sync)
+        {
+            // Same division encoding as the effects (0 = 1/64 .. 6 = 1 bar); 7+ = longer than a bar.
+            const auto division = s.has (src + "_NoteDivision") ? s.get (src + "_NoteDivision") : 5.0;
+            if (division > 6.5)
+                approx.add ("LFO " + String (l + 1) + ": note value longer than one bar shortened to 1/1");
+            p.set (divId, mapDivision (std::min (6.0, division), 0.0, "LFO " + String (l + 1), approx));
+        }
+        approx.add ("LFO " + String (l + 1) + ": shape " + String (shape) + " assumed to be " + String (shapes[shape])
+                    + "; modulation amounts are applied on the destination's full range (source scaling not published)");
     }
 
     // ---- Level safety. Measured on the 650-preset sample: positive Tone on a saturated
@@ -552,6 +717,23 @@ PresetImporter::Result PresetImporter::convert (const String& xmlText, const Str
             const auto out = (p.contains (ParamID::outputGain) ? static_cast<double> (p[ParamID::outputGain]) : 0.0) - 3.0;
             p.set (ParamID::outputGain, juce::jlimit (-24.0, 6.0, out));
             approx.add ("Output trimmed by 3 dB: several effects are fully wet");
+        }
+    }
+
+    // EQ boosts (up to +15 dB) are new in the 0.8 conversion. Measured on the archive: the
+    // two presets that then peaked above 0 dBFS both boost the high band by ~+10 dB, so
+    // a third of the largest boost is taken off the output.
+    if (p.contains (ParamID::eqEnabled))
+    {
+        double boost = 0.0;
+        for (auto* id : { ParamID::eqLowGain, ParamID::eqMidGain, ParamID::eqHighGain })
+            boost = std::max (boost, static_cast<double> (p[id]));
+        if (boost > 1.0)
+        {
+            const auto trim = -boost / 3.0;
+            const auto out = (p.contains (ParamID::outputGain) ? static_cast<double> (p[ParamID::outputGain]) : 0.0) + trim;
+            p.set (ParamID::outputGain, juce::jlimit (-24.0, 6.0, out));
+            approx.add ("Output trimmed by " + String (trim, 1) + " dB to compensate the EQ boost");
         }
     }
 
