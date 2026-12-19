@@ -230,7 +230,9 @@ TEST_CASE_METHOD (Fixture, "Latency: switching Pitch on and off while audio play
 
         // Steady 220 Hz sine; toggle Pitch several times mid-stream.
         const auto seconds = 2.0;
-        std::vector<float> in (static_cast<size_t> (sr * seconds));
+        // Whole blocks only, so every block reads inside the input.
+        const auto blocks = static_cast<size_t> (sr * seconds) / static_cast<size_t> (block);
+        std::vector<float> in (blocks * static_cast<size_t> (block));
         for (size_t i = 0; i < in.size(); ++i)
             in[i] = 0.3f * std::sin (juce::MathConstants<float>::twoPi * 220.0f * static_cast<float> (i) / static_cast<float> (sr));
 
