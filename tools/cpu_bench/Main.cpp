@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstdio>
 #include <random>
+#include <string>
 
 namespace
 {
@@ -71,11 +72,72 @@ void configure (sfx::ShobeatsAudioProcessor& p, Config c)
             set (p, sfx::modAmountId (s), 0.3f);
         }
 }
+// Measured delay: cross-correlates band-limited noise with the output (all pedals off,
+// Pitch at 0 st when on, so the output is a pure delay of the input).
+int measureLag (double sr, bool pitchOn)
+{
+    sfx::ShobeatsAudioProcessor p;
+    configure (p, Config::allOff);
+    set (p, sfx::ParamID::pitchEnabled, pitchOn ? 1.0f : 0.0f);
+    set (p, sfx::ParamID::pitchSemitones, 0.0f);
+    p.setRateAndBufferSizeDetails (sr, 512);
+    p.prepareToPlay (sr, 512);
+    const auto maxLag = static_cast<int> (sr * 0.03);
+    const int n = maxLag + 16384;
+    std::vector<float> in (static_cast<size_t> (n)), out (static_cast<size_t> (n));
+    std::mt19937 rng (5);
+    std::uniform_real_distribution<float> u (-1.0f, 1.0f);
+    float lp = 0.0f;
+    for (auto& x : in)
+        x = 0.4f * (lp += 0.25f * (u (rng) - lp));
+    juce::AudioBuffer<float> buffer (2, 512);
+    juce::MidiBuffer midi;
+    for (int start = 0; start < n; start += 512)
+    {
+        const auto len = std::min (512, n - start);
+        buffer.setSize (2, len, false, false, true);
+        for (int i = 0; i < len; ++i)
+            for (int ch = 0; ch < 2; ++ch)
+                buffer.setSample (ch, i, in[static_cast<size_t> (start + i)]);
+        p.processBlock (buffer, midi);
+        for (int i = 0; i < len; ++i)
+            out[static_cast<size_t> (start + i)] = buffer.getSample (0, i);
+    }
+    int best = 0;
+    double bestValue = -1.0;
+    for (int lag = 0; lag <= maxLag; ++lag)
+    {
+        double acc = 0.0;
+        for (int i = maxLag; i < n; ++i)
+            acc += static_cast<double> (in[static_cast<size_t> (i - lag)]) * out[static_cast<size_t> (i)];
+        if (acc > bestValue)
+        {
+            bestValue = acc;
+            best = lag;
+        }
+    }
+    return best;
+}
 } // namespace
 
 int main (int argc, char** argv)
 {
     juce::ScopedJuceInitialiser_GUI juceInit;
+    if (argc > 1 && std::string (argv[1]) == "--latency")
+    {
+        std::printf ("%8s %6s %10s %10s\n", "rate", "pitch", "reported", "measured");
+        for (const double sr : { 44100.0, 48000.0, 88200.0, 96000.0 })
+            for (const bool pitchOn : { false, true })
+            {
+                sfx::ShobeatsAudioProcessor p;
+                configure (p, Config::allOff);
+                set (p, sfx::ParamID::pitchEnabled, pitchOn ? 1.0f : 0.0f);
+                p.setRateAndBufferSizeDetails (sr, 512);
+                p.prepareToPlay (sr, 512);
+                std::printf ("%8.1f %6s %10d %10d\n", sr / 1000.0, pitchOn ? "on" : "off", p.getLatencySamples(), measureLag (sr, pitchOn));
+            }
+        return 0;
+    }
     const double seconds = argc > 1 ? std::atof (argv[1]) : 10.0;
     constexpr int block = 512;
     std::printf ("CPU: %s\n", juce::SystemStats::getCpuModel().toRawUTF8());
