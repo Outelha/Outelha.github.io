@@ -145,7 +145,30 @@ Change the rules in `SoundLab.cpp` and bump `generatorVersion` so older seeds st
 
 ## Status in 0.8
 
-- The 409 Lab presets are unchanged. They are part of the 470-render compatibility check
-  (`tools/compat_render`), and all of them render bit-identically in 0.7 and 0.8.
-- The generator does not yet use the 0.8 controls (pitch, EQ, width, LFO matrix, new pedal
-  modes). New Lab batches therefore sound like 0.7 batches. Extending the rules is open work.
+- The 409 Lab presets are unchanged: `presets/lab/*.json` has no diff against 0.7 (commit
+  32a63c5), and all of them render bit-identically in 0.7 and 0.8 (`tools/compat_render`).
+- Loading a preset sets every parameter it does not mention to its default
+  (`Preset::applyTo`), so an old preset always switches the 0.8 modules (Pitch, EQ, Width,
+  modulation) off and sounds as in 0.7.
+- The generator does not use the 0.8 controls yet.
+
+## Proposal: 0.8 feature batch (separate, optional milestone – not started)
+
+Goal: new original presets that use the 0.8 features, curated by ear, without touching the
+409 existing presets.
+
+1. **Generator version 2, opt-in.** Bump `generatorVersion` to 2 and add rules for the new
+   controls (Delay character / drive / freeze, Reverse feedback and filters, Saturation Focus,
+   Tape scrape and flux, Reverb characters, EQ, Width, and at most two modulation routings).
+   Version 1 rules stay as they are, so `--generator 1` with the old seeds still reproduces
+   the current banks byte for byte (a test would check this).
+2. **Separate output.** Write to `presets/lab_v2/` and keep it out of the plugin build until
+   it is approved: the build only embeds `presets/lab/` today.
+3. **Avoid Pitch in generated presets at first.** It adds about 23 ms of latency and is the
+   least approved module by ear.
+4. **Same audio QC** (level, peaks, tails, mono) plus a modulation check (no slot may push a
+   destination to its limit for long).
+5. **Curation.** You rate and hide candidates in the browser as today; only approved presets
+   move into a new category or replace nothing.
+6. **Release decision.** Only after listening approval are the approved presets compiled in,
+   in a new category, with the preset counts updated in the Shopify handoff.

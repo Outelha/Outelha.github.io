@@ -57,7 +57,7 @@ keep the un-modulated base values.
 
 | Feature | Status | Source | Notes |
 | --- | --- | --- | --- |
-| Pitch shifter ±24 st, ±100 ct, mix (before the chain) | IMPLEMENTED BUT UNVERIFIED | `dsp/Utility.cpp` | two-head granular, 46 ms window. +12 st measured within 2 % of the target. **Not transparent** (grain artefacts on sustained tones). **Its 23 ms delay is not reported to the host** – see Known issues |
+| Pitch shifter ±24 st, ±100 ct, mix (before the chain) | IMPLEMENTED BUT UNVERIFIED | `dsp/Utility.cpp` | two-head granular, 46 ms window. +12 st measured within 2 % of the target. **Not transparent** (grain artefacts on sustained tones). Its delay (1022–2216 samples, about 23 ms) is reported to the host while Pitch is on; measured = reported at 44.1/48/88.2/96 kHz (`LatencyTests.cpp`, `RELEASE_CANDIDATE_0.8.md`) |
 | 3-band EQ (low shelf, parametric mid, high shelf, ±15 dB), after the chain | COMPLETE AND TESTED | `dsp/Utility.cpp` | measured response = `Equalizer::magnitudeDb()` within 0.5 dB; the Global page draws that curve |
 | Stereo width 0–200 % with mono bass 20–500 Hz | COMPLETE AND TESTED | `dsp/Utility.cpp` | mono fold-down unchanged up to 100 %, never boosted above; mono bass is a 12 dB/oct high-pass on the side signal (the first version only reached −9 dB; caught by the test and fixed) |
 | Output correlation meter | COMPLETE AND TESTED | `PluginProcessor.cpp` (≈300 ms smoothing), `ui/GlobalPanel.cpp` | |
@@ -108,7 +108,7 @@ source curves and are reported as such in every preset's notes.
   (`ParityTests.cpp`), at block sizes 1–4096 with all modulation active (`CompatibilityTests.cpp`),
   and across the 652 converted presets (0 non-finite, loudest peak −2.1 dBFS on the test signal).
 - Denormal / non-finite guards (`sanitise`) on every new feedback path.
-- Latency reported: 6 samples (the 4× oversampled saturation, unchanged from 0.7).
+- Latency reported: 6 samples (the 4× oversampled saturation, unchanged from 0.7), plus the Pitch delay while Pitch is on.
 - CPU, measured with `tools/cpu_bench` (10 s, 512-sample blocks, median of 3, one instance,
   one core of an Intel Xeon @ 2.10 GHz cloud VM, Linux Release build). Measurements on this
   machine only; a user's computer will differ:
@@ -131,11 +131,10 @@ source curves and are reported as such in every preset's notes.
 
 ## 9. Known issues
 
-1. **Pitch module latency is not reported.** With Pitch on, the whole output is delayed by about
-   23 ms (half the 46 ms window); hosts do not compensate it. Options: report it (changes the
-   plugin latency whenever Pitch is switched, which some hosts handle by re-initialising), or a
-   shorter window (more artefacts). Decision needed before a release that advertises Pitch for
-   timing-critical use.
+1. ~~Pitch module latency is not reported.~~ **Fixed in the release candidate:** the latency is
+   reported and follows the Pitch switch; dry/wet, bypass and offline rendering are aligned.
+   How FL Studio reacts to a latency change during playback is still to be checked by hand.
+   A shorter, lower-latency window was measured and rejected (see `RELEASE_CANDIDATE_0.8.md`).
 2. Delay character, Tape scrape/flux, Chorus analog, Reverb characters and the pitch shifter
    have not been judged by ear.
 3. The Sound Lab does not yet generate presets with the 0.8 features.
