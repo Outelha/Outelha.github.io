@@ -1,0 +1,11 @@
+SHOBEATS FX (VST3, Windows 64-bit)
+
+This installer copies the plugin to:
+  C:\Program Files\Common Files\VST3\ShobeatsFX.vst3
+
+Your own presets, imported presets and preset ratings are stored in
+  %APPDATA%\SHOBEATS\SHOBEATS FX\
+They are not changed by installing, upgrading or uninstalling.
+
+Close your DAW before installing. After installing, rescan plugins in your
+DAW (FL Studio: Options > Manage plugins > Find installed plugins).
