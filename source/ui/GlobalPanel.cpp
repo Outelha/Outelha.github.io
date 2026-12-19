@@ -1,5 +1,7 @@
 #include "GlobalPanel.h"
 
+#include <array>
+
 #include "Hardware.h"
 #include "PluginProcessor.h"
 #include "dsp/Utility.h"
@@ -377,7 +379,9 @@ void GlobalPanel::paintPanel (Graphics& g)
 
     // Section dividers and titles.
     g.setColour (Colours::white.withAlpha (0.07f));
-    for (auto x : page == Page::utility ? std::initializer_list<float> { 574.0f, 976.0f } : std::initializer_list<float> { 644.0f, 880.0f })
+    const std::array<float, 2> dividers = page == Page::utility ? std::array<float, 2> { 574.0f, 976.0f }
+                                                                : std::array<float, 2> { 644.0f, 880.0f };
+    for (auto x : dividers)
         g.fillRect (x, 34.0f, 1.0f, 340.0f);
     g.fillRect (330.0f, 34.0f, 1.0f, 340.0f);
     for (const auto& [r, text] : sectionTitles)
