@@ -249,6 +249,9 @@ jobs:
           stage/tools/shobeats_cpu_bench --latency | tee latency-${{ matrix.arch }}.txt
           awk 'NR>1 && $3!=$4 {bad=1} END {exit bad}' latency-${{ matrix.arch }}.txt
 
+      - name: CPU use on this architecture (indicative; shared CI machine)
+        run: stage/tools/shobeats_cpu_bench 3 | tee cpu-${{ matrix.arch }}.txt
+
       - name: Install for the current user (validation only)
         run: |
           mkdir -p ~/Library/Audio/Plug-Ins/VST3 ~/Library/Audio/Plug-Ins/Components
@@ -312,6 +315,7 @@ jobs:
             plugin-tests-*.txt
             render-baseline-*.txt
             latency-*.txt
+            cpu-*.txt
             auval-*.txt
             pluginval-*.txt
             pluginval-logs
