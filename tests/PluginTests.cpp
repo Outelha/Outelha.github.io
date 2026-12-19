@@ -9,6 +9,10 @@
 #include <random>
 #include <thread>
 
+#if JUCE_MAC
+ #include <CoreFoundation/CoreFoundation.h>
+#endif
+
 using sfx::ShobeatsAudioProcessor;
 namespace ParamID = sfx::ParamID;
 
@@ -578,7 +582,9 @@ TEST_CASE_METHOD (JuceFixture, "Plugin: editor survives parameter changes from a
         juce::Random r (99);
         // At least 300 rounds, and keep going until the UI has rendered at least 10 times
         // under the changing parameters (independent of how busy the machine is).
-        for (int block = 0; block < 300 || renders.load() < 10; ++block)
+        // Bounded: if the message loop is not running, the test fails instead of hanging.
+        const auto deadline = juce::Time::getMillisecondCounter() + 60000u;
+        for (int block = 0; block < 300 || (renders.load() < 10 && juce::Time::getMillisecondCounter() < deadline); ++block)
         {
             for (auto* param : p.getParameters())
                 param->setValueNotifyingHost (r.nextFloat());
@@ -589,7 +595,9 @@ TEST_CASE_METHOD (JuceFixture, "Plugin: editor survives parameter changes from a
         // Let pending async UI updates drain, then leave the message loop.
         juce::Thread::sleep (200);
         stopRequested = true;
+#if ! JUCE_MAC
         juce::MessageManager::getInstance()->stopDispatchLoop();
+#endif
     });
 
     // Diagnostic watchdog (macOS port): if the test hangs, say where before ctest kills it.
@@ -607,7 +615,17 @@ TEST_CASE_METHOD (JuceFixture, "Plugin: editor survives parameter changes from a
         }
     });
 
+#if JUCE_MAC
+    // On macOS, MessageManager::runDispatchLoop() ([NSApp run]) returns at once in this console
+    // test process: a stack sample on GitHub's macOS 15 runner showed the message thread already
+    // waiting in automation.join() while the automation thread kept going because no UI render
+    // ever ran. JUCE's message queue and timers live on the main CFRunLoop, so pump that
+    // directly until the automation thread is finished. (A real host runs its own loop.)
+    while (! stopRequested.load())
+        CFRunLoopRunInMode (kCFRunLoopDefaultMode, 0.01, true);
+#else
     juce::MessageManager::getInstance()->runDispatchLoop();
+#endif
     loopExited = true;
     watchdog.join();
     automation.join();
