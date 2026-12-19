@@ -37,6 +37,7 @@ jobs:
     timeout-minutes: 90
     outputs:
       version: ${{ steps.meta.outputs.version }}
+      unit_tests: ${{ steps.ctest.outcome }}
     steps:
       - name: Checkout exact commit (with pinned JUCE and Catch2 submodules)
         uses: actions/checkout@v4
@@ -147,6 +148,10 @@ jobs:
           cat hang-test-output.txt
 
       - name: Unit tests (native arm64)
+        id: ctest
+        # A failure here is reported by the "verdict" job at the end, after the validation and
+        # packaging jobs have also run, so one CI run shows every problem at once.
+        continue-on-error: true
         run: ctest --test-dir build --output-on-failure --no-tests=error --timeout 300 2>&1 | tee ctest-arm64.txt
 
       - name: Render-baseline summary (arm64 vs Linux x86_64 reference)
@@ -229,6 +234,8 @@ jobs:
           lipo -archs stage/plugins/${PLUGIN_NAME}.vst3/Contents/MacOS/${PLUGIN_NAME}
 
       - name: Unit tests on this architecture (same universal binaries, native slice)
+        id: tests
+        continue-on-error: true
         run: |
           # The test binaries were built in the same workspace path, so their fixture paths resolve here.
           stage/tools/shobeats_dsp_tests --reporter compact 2>&1 | tail -3
@@ -289,6 +296,10 @@ jobs:
         run: |
           stage/tools/shobeats_compat_render renders-${{ matrix.arch }}
           ls renders-${{ matrix.arch }} | wc -l
+
+      - name: Fail if the unit tests failed on this architecture
+        if: steps.tests.outcome == 'failure'
+        run: exit 1
 
       - name: Upload validation logs
         if: always()
@@ -465,3 +476,18 @@ jobs:
             SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 30
+
+  # -----------------------------------------------------------------------------------------
+  verdict:
+    name: Verdict (fails if any check above failed)
+    needs: [build, validate, arch-compare, asan, package]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - run: |
+          echo "unit tests (arm64, build job): ${{ needs.build.outputs.unit_tests }}"
+          echo "build: ${{ needs.build.result }}  validate: ${{ needs.validate.result }}  arch-compare: ${{ needs.arch-compare.result }}  asan: ${{ needs.asan.result }}  package: ${{ needs.package.result }}"
+          test "${{ needs.build.outputs.unit_tests }}" = success
+          for r in "${{ needs.build.result }}" "${{ needs.validate.result }}" "${{ needs.arch-compare.result }}" "${{ needs.asan.result }}" "${{ needs.package.result }}"; do
+            test "$r" = success
+          done
