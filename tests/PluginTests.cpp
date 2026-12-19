@@ -937,8 +937,9 @@ TEST_CASE_METHOD (JuceFixture, "DELAY skin: controls keep driving their paramete
             collect (*child);
     };
     collect (view);
-    // Advanced pedal: Time, Division, Feedback. Panel: Time, Division, Feedback, Low Cut, High Cut, Width, Mix.
-    CHECK (skinned.size() == 10);
+    // Advanced pedal: Time, Division, Feedback. Panel: Time, Division, Feedback, Low Cut, High Cut, Width, Mix,
+    // and (0.8) Drive, Mod, Mod Rate.
+    CHECK (skinned.size() == 13);
     for (auto* s : skinned)
     {
         const auto before = s->getValue();
@@ -1011,4 +1012,81 @@ TEST_CASE_METHOD (JuceFixture, "DELAY skin: Main and Advanced render at every ed
             }
     }
     p.editorBeingDeleted (ui.editor.get());
+}
+
+TEST_CASE_METHOD (JuceFixture, "UI 0.8: every new parameter has a bound control and the Global page opens and closes", "[plugin][gui][parity]")
+{
+#if JUCE_LINUX
+    if (std::getenv ("DISPLAY") == nullptr)
+        SKIP ("No display available");
+#endif
+    ShobeatsAudioProcessor p;
+    prepare (p);
+    std::unique_ptr<juce::AudioProcessorEditor> editor (p.createEditorAndMakeActive());
+    auto& view = dynamic_cast<sfx::ShobeatsAudioProcessorEditor&> (*editor).getView();
+    view.setAdvanced (true);
+
+    // Collect the parameter names shown by every slider, button and combo box tooltip on
+    // every pedal page and both Global pages.
+    juce::StringArray bound;
+    std::function<void (juce::Component&)> collect = [&] (juce::Component& c) {
+        if (! c.isVisible())
+            return;
+        if (auto* t = dynamic_cast<juce::SettableTooltipClient*> (&c))
+            bound.add (t->getTooltip().upToFirstOccurrenceOf ("  -  ", false, false).trim());
+        if (c.getTitle().isNotEmpty())
+            bound.add (c.getTitle());
+        for (auto* child : c.getChildren())
+            collect (*child);
+    };
+    const auto* prefix = std::getenv ("SHOBEATS_SNAPSHOT_DIR");
+    auto snap = [&] (const juce::String& name) {
+        const auto image = editor->createComponentSnapshot (editor->getLocalBounds());
+        if (prefix != nullptr)
+        {
+            juce::PNGImageFormat png;
+            juce::FileOutputStream out (juce::File (prefix).getChildFile (name + ".png"));
+            out.setPosition (0);
+            out.truncate();
+            png.writeImageToStream (image, out);
+        }
+    };
+    for (int i = 0; i < sfx::numEffects; ++i)
+    {
+        view.getPedalboard().select (static_cast<sfx::EffectId> (i));
+        collect (view);
+        snap ("pedal_" + juce::String (i));
+    }
+    view.showGlobal (true);
+    CHECK (view.getGlobalPanel().isVisible());
+    CHECK_FALSE (view.getDetailPanel().isVisible());
+    for (auto page : { sfx::ui::GlobalPanel::Page::utility, sfx::ui::GlobalPanel::Page::modulation })
+    {
+        view.getGlobalPanel().showPage (page);
+        CHECK (view.getGlobalPanel().getNumBoundControls() > 10);
+        setParam (p, ParamID::lfo1Sync, 0.0f);
+        setParam (p, ParamID::lfo2Sync, 0.0f);
+        collect (view);
+        // Synced LFOs swap the rate knob for the division knob.
+        setParam (p, ParamID::lfo1Sync, 1.0f);
+        setParam (p, ParamID::lfo2Sync, 1.0f);
+        collect (view);
+        snap (page == sfx::ui::GlobalPanel::Page::utility ? "global_utility" : "global_modulation");
+    }
+
+    for (std::size_t i = sfx::numLegacyParameters; i < sfx::numParameters; ++i)
+    {
+        auto* param = p.getState().getParameter (sfx::allParameterIds[i]);
+        REQUIRE (param != nullptr);
+        INFO (param->getName (64));
+        CHECK (bound.contains (param->getName (64)));
+    }
+
+    // Selecting a pedal returns to its settings.
+    view.getPedalboard().select (sfx::EffectId::delay);
+    CHECK (view.getDetailPanel().isVisible());
+    CHECK_FALSE (view.getGlobalPanel().isVisible());
+
+    p.editorBeingDeleted (editor.get());
+    editor.reset();
 }

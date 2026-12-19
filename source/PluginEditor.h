@@ -3,6 +3,7 @@
 #include "PluginProcessor.h"
 #include "ui/Controls.h"
 #include "ui/DetailPanel.h"
+#include "ui/GlobalPanel.h"
 #include "ui/MainPanel.h"
 #include "ui/Pedalboard.h"
 #include "ui/PresetBrowser.h"
@@ -32,6 +33,8 @@ public:
 
     ui::Pedalboard& getPedalboard() noexcept { return pedalboard; }
     ui::DetailPanel& getDetailPanel() noexcept { return detail; }
+    ui::GlobalPanel& getGlobalPanel() noexcept { return global; }
+    void showGlobal (bool show);
     ui::MainPanel& getMainPanel() noexcept { return mainPanel; }
     void showBrowser (bool show);
     ui::PresetBrowser& getBrowser() noexcept { return browser; }
@@ -49,6 +52,8 @@ private:
     ui::MainPanel mainPanel;
     ui::Pedalboard pedalboard;
     ui::DetailPanel detail;
+    ui::GlobalPanel global;
+    bool globalShown = false;
     ui::PresetBrowser browser;
     ui::SavePresetPanel savePanel;
     bool advanced = false;

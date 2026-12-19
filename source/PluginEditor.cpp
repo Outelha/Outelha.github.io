@@ -77,6 +77,7 @@ MainView::MainView (ShobeatsAudioProcessor& p)
       mainPanel (p, frameClock),
       pedalboard (p.getState(), p.getChainOrder(), frameClock, p.getVisualFeed()),
       detail (p.getState(), frameClock, p.getVisualFeed()),
+      global (p),
       browser (p.getPresetManager()),
       savePanel (p.getPresetManager())
 {
@@ -86,6 +87,7 @@ MainView::MainView (ShobeatsAudioProcessor& p)
     addAndMakeVisible (mainPanel);
     addChildComponent (pedalboard);
     addChildComponent (detail);
+    addChildComponent (global);
     addChildComponent (browser);
     addChildComponent (savePanel);
 
@@ -98,7 +100,12 @@ MainView::MainView (ShobeatsAudioProcessor& p)
     browser.onClose = [this] { showBrowser (false); };
     savePanel.onClose = [this] { showSavePanel (false); };
 
-    pedalboard.onSelectionChanged = [this] (EffectId id) { detail.showEffect (id); };
+    pedalboard.onSelectionChanged = [this] (EffectId id) {
+        detail.showEffect (id);
+        showGlobal (false);
+    };
+    detail.onShowGlobal = [this] { showGlobal (true); };
+    global.onClose = [this] { showGlobal (false); };
     detail.onMove = [this] (int direction) { pedalboard.nudgeSelected (direction); };
     detail.showEffect (pedalboard.getSelected());
     detail.setBpm (p.getCurrentBpm());
@@ -116,10 +123,18 @@ void MainView::setAdvanced (bool shouldShowAdvanced)
     advanced = shouldShowAdvanced;
     mainPanel.setVisible (! advanced);
     pedalboard.setVisible (advanced);
-    detail.setVisible (advanced);
+    detail.setVisible (advanced && ! globalShown);
+    global.setVisible (advanced && globalShown);
     viewSwitch.setButtonText (advanced ? "Main" : "Advanced");
     viewSwitch.repaint();
     chassis.repaint();
+}
+
+void MainView::showGlobal (bool show)
+{
+    globalShown = show;
+    detail.setVisible (advanced && ! globalShown);
+    global.setVisible (advanced && globalShown);
 }
 
 void MainView::showBrowser (bool show)
@@ -169,6 +184,7 @@ void MainView::resized()
 
     pedalboard.setBounds (14, 96, 1232, 318);
     detail.setBounds (10, 422, 1240, 408);
+    global.setBounds (10, 422, 1240, 408);
 
     browser.setBounds (getLocalBounds());
     savePanel.setBounds (getLocalBounds());

@@ -15,6 +15,7 @@ namespace
 const Rectangle<int> infoArea { 52, 30, 270, 90 };
 const Rectangle<int> powerArea { 50, 124, 100, 38 };
 const Rectangle<int> movesArea { 50, 176, 266, 38 };
+const Rectangle<int> globalArea { 160, 124, 156, 38 }; // beside the ON switch
 const Rectangle<int> artArea { 20, 226, 300, 162 };
 const Rectangle<int> displayArea { 330, 32, 350, 344 };
 const Rectangle<int> controlsArea { 704, 34, 500, 340 };
@@ -33,12 +34,13 @@ float norm (const APVTS& s, const char* id)
     return 0.0f;
 }
 
-void applyKnobLook (Component& c)
+void applyKnobLook (Component& c, bool compact)
 {
-    auto style = [] (Knob& k) {
+    // Pages with more than six controls use two or three rows of smaller knobs.
+    auto style = [compact] (Knob& k) {
         k.setValueWindow (true);
-        k.setCaptionFont (font (Type::labelBold, 18.0f, 0.04f));
-        k.getSlider().setTextBoxStyle (Slider::TextBoxBelow, false, 92, 28);
+        k.setCaptionFont (font (Type::labelBold, compact ? 14.0f : 18.0f, 0.04f));
+        k.getSlider().setTextBoxStyle (Slider::TextBoxBelow, false, compact ? 74 : 92, compact ? 22 : 28);
     };
     if (auto* k = dynamic_cast<Knob*> (&c))
         style (*k);
@@ -271,6 +273,9 @@ DetailPanel::DetailPanel (APVTS& s, FrameClock& clock, const VisualFeed& feed)
     }
     moveLeft.onClick = [this] { if (onMove) onMove (-1); };
     moveRight.onClick = [this] { if (onMove) onMove (1); };
+    addAndMakeVisible (globalButton);
+    globalButton.setTooltip ("Global modules and modulation: Pitch, EQ, Stereo Width, LFOs, envelope, macros, matrix");
+    globalButton.onClick = [this] { if (onShowGlobal) onShowGlobal(); };
     showEffect (EffectId::saturation);
     startTimerHz (10);
 }
@@ -303,10 +308,15 @@ void DetailPanel::showEffect (EffectId id)
             knob (ParamID::satTone, "Tone");
             knob (ParamID::satOutput, "Output");
             knob (ParamID::satMix, "Mix");
+            knob (ParamID::satFreq, "Focus Hz");
+            knob (ParamID::satFocus, "Focus");
+            knob (ParamID::satBandwidth, "Width");
             break;
         case EffectId::resampler:
+            chip (ParamID::rsPreFilter, "Anti-Alias");
             knob (ParamID::rsRate, "Rate");
             knob (ParamID::rsBits, "Bits");
+            knob (ParamID::rsDrive, "Drive");
             knob (ParamID::rsFilter, "Filter");
             knob (ParamID::rsJitter, "Jitter");
             knob (ParamID::rsMix, "Mix");
@@ -318,14 +328,21 @@ void DetailPanel::showEffect (EffectId id)
             knob (ParamID::tapeNoise, "Noise");
             knob (ParamID::tapeAge, "Age");
             knob (ParamID::tapeMix, "Mix");
+            knob (ParamID::tapeWowRate, "Wow Rate");
+            knob (ParamID::tapeFlutterRate, "Flut. Rate");
+            knob (ParamID::tapeScrape, "Scrape");
+            knob (ParamID::tapeFlux, "Flux");
+            knob (ParamID::tapeLowCut, "Low Cut");
             break;
         case EffectId::chorus:
+            segments (ParamID::chorusWave);
             knob (ParamID::chorusRate, "Rate");
             knob (ParamID::chorusDepth, "Depth");
             knob (ParamID::chorusDelay, "Delay");
             knob (ParamID::chorusFeedback, "Feedback");
             knob (ParamID::chorusWidth, "Width");
             knob (ParamID::chorusMix, "Mix");
+            knob (ParamID::chorusDrive, "Analog");
             break;
         case EffectId::tremolo:
             segments (ParamID::tremShape);
@@ -339,24 +356,35 @@ void DetailPanel::showEffect (EffectId id)
             swap (ParamID::revSync, ParamID::revTime, ParamID::revDivision, "Length");
             knob (ParamID::revPitch, "Pitch");
             knob (ParamID::revMix, "Mix");
+            knob (ParamID::revFeedback, "Feedback");
+            knob (ParamID::revLowCut, "Low Cut");
+            knob (ParamID::revHighCut, "High Cut");
             break;
         case EffectId::delay:
+            segments (ParamID::delayMode);
             chip (ParamID::delaySync, "BPM Sync");
             chip (ParamID::delayPingPong, "Ping-Pong");
+            chip (ParamID::delayFreeze, "Freeze");
             swap (ParamID::delaySync, ParamID::delayTime, ParamID::delayDivision, "Time");
             knob (ParamID::delayFeedback, "Feedback");
             knob (ParamID::delayLowCut, "Low Cut");
             knob (ParamID::delayHighCut, "High Cut");
             knob (ParamID::delayWidth, "Width");
             knob (ParamID::delayMix, "Mix");
+            knob (ParamID::delayDrive, "Drive");
+            knob (ParamID::delayMod, "Mod");
+            knob (ParamID::delayModRate, "Mod Rate");
             break;
         case EffectId::reverb:
+            segments (ParamID::reverbMode);
             knob (ParamID::reverbSize, "Size");
             knob (ParamID::reverbDecay, "Decay");
             knob (ParamID::reverbDamping, "Damping");
             knob (ParamID::reverbPredelay, "Pre-Delay");
             knob (ParamID::reverbWidth, "Width");
             knob (ParamID::reverbMix, "Mix");
+            knob (ParamID::reverbLowDamp, "Low Damp");
+            knob (ParamID::reverbMod, "Mod");
             break;
     }
 
@@ -364,7 +392,7 @@ void DetailPanel::showEffect (EffectId id)
         addAndMakeVisible (c);
     for (auto* c : knobs)
     {
-        applyKnobLook (*c);
+        applyKnobLook (*c, knobs.size() > 6);
         if (id == EffectId::delay)
         {
             // Bitmap knob layers (ShobeatsLookAndFeel::drawSkinnedPanelKnob); the slider,
@@ -434,6 +462,7 @@ void DetailPanel::resized()
     auto moves = movesArea;
     moveLeft.setBounds (moves.removeFromLeft (126));
     moveRight.setBounds (moves.removeFromRight (126));
+    globalButton.setBounds (globalArea);
 
     auto area = controlsArea;
 
@@ -441,13 +470,16 @@ void DetailPanel::resized()
     if (! topRow.isEmpty())
     {
         auto row = area.removeFromTop (44);
-        int fixed = 0, segmentsCount = 0;
+        int chips = 0, segmentsCount = 0;
         for (auto* c : topRow)
-            dynamic_cast<SegmentedChoice*> (c) != nullptr ? ++segmentsCount : fixed += 150;
+            dynamic_cast<SegmentedChoice*> (c) != nullptr ? ++segmentsCount : ++chips;
+        // Chips are 150 wide; with segments beside several chips they share the row.
+        const auto chipW = segmentsCount > 0 && chips >= 3 ? 96 : (segmentsCount > 0 && chips == 2 ? 118 : 150);
+        const auto fixed = chips * chipW;
         const auto segW = segmentsCount > 0 ? (row.getWidth() - fixed - 10 * (topRow.size() - 1)) / segmentsCount : 0;
         for (auto* c : topRow)
         {
-            const auto w = dynamic_cast<SegmentedChoice*> (c) != nullptr ? segW : 150;
+            const auto w = dynamic_cast<SegmentedChoice*> (c) != nullptr ? segW : chipW;
             c->setBounds (row.removeFromLeft (w));
             row.removeFromLeft (10);
         }
@@ -461,7 +493,9 @@ void DetailPanel::resized()
     const auto n = knobs.size();
     if (n == 0)
         return;
-    const auto perRow = (! topRow.isEmpty() && n > 4) ? (n + 1) / 2 : n;
+    // Up to 4 per row on pages with more than 6 controls (2-3 rows of compact knobs),
+    // otherwise the original layout.
+    const auto perRow = n > 6 ? jmin (4, (n + 1) / 2) : ((! topRow.isEmpty() && n > 4) ? (n + 1) / 2 : n);
     const auto rows = (n + perRow - 1) / perRow;
     const auto cellW = jmin (150, area.getWidth() / perRow);
     const auto cellH = jmin (rows > 1 ? 140 : 190, area.getHeight() / rows);

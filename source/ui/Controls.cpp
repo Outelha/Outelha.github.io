@@ -117,6 +117,8 @@ ToggleChip::ToggleChip (APVTS& state, const juce::String& paramId, const juce::S
     setClickingTogglesState (true);
     setColour (juce::TextButton::buttonOnColourId, accent);
     attachment = std::make_unique<APVTS::ButtonAttachment> (state, paramId, *this);
+    if (auto* param = state.getParameter (paramId))
+        setTooltip (param->getName (64));
 }
 
 //==============================================================================
@@ -125,6 +127,7 @@ SegmentedChoice::SegmentedChoice (APVTS& state, const juce::String& paramId, juc
     auto* parameter = dynamic_cast<juce::AudioParameterChoice*> (state.getParameter (paramId));
     jassert (parameter != nullptr);
 
+    setTitle (parameter->getName (64)); // accessibility: the control's name
     const auto& choices = parameter->choices;
     for (int i = 0; i < choices.size(); ++i)
     {

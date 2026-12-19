@@ -39,6 +39,8 @@ public:
 
     // Called with -1 / +1 when the user moves the effect in the chain.
     std::function<void (int)> onMove;
+    // Opens the Global page (Pitch, EQ, Width, modulation).
+    std::function<void()> onShowGlobal;
 
     void resized() override;
 
@@ -52,6 +54,7 @@ private:
     EffectDisplay display;
     EffectArt art;
     juce::TextButton moveLeft { "<  Earlier" }, moveRight { "Later  >" };
+    juce::TextButton globalButton { "Global  /  Mod  >" };
     std::unique_ptr<ToggleChip> power;
     juce::OwnedArray<juce::Component> topRow; // segmented choices, toggle chips
     juce::OwnedArray<juce::Component> knobs;  // Knob or SyncSwap, in display order
