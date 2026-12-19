@@ -600,9 +600,9 @@ TEST_CASE_METHOD (JuceFixture, "Plugin: editor survives parameter changes from a
             juce::Thread::sleep (100);
         if (! loopExited.load())
         {
-            std::printf ("WATCHDOG: hang after 120 s: rounds=%d renders=%d done=%d stopRequested=%d loopExited=%d\n",
-                         rounds.load(), renders.load(), (int) done.load(), (int) stopRequested.load(), (int) loopExited.load());
-            std::fflush (stdout);
+            std::fprintf (stderr, "WATCHDOG: hang after 120 s: rounds=%d renders=%d done=%d stopRequested=%d loopExited=%d\n",
+                          rounds.load(), renders.load(), (int) done.load(), (int) stopRequested.load(), (int) loopExited.load());
+            std::fflush (stderr);
             std::abort();
         }
     });

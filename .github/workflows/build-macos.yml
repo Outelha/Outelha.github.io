@@ -128,8 +128,26 @@ jobs:
             codesign --verify --strict --verbose=2 "$b"
           done
 
+      - name: "Diagnose: editor + background-thread parameter test (stack samples if it hangs)"
+        continue-on-error: true
+        run: |
+          t=$(find build/tests -type f -perm -u+x -name shobeats_plugin_tests | head -1)
+          "$t" "Plugin: editor survives parameter changes from a background thread" > hang-test-output.txt 2>&1 &
+          pid=$!
+          for i in $(seq 1 60); do kill -0 $pid 2>/dev/null || break; sleep 1; done
+          if kill -0 $pid 2>/dev/null; then
+            echo "still running after 60 s: sampling every thread's stack"
+            sample $pid 3 -file hang-sample.txt >/dev/null 2>&1 || true
+            sed -n '1,400p' hang-sample.txt || true
+            sleep 65   # let the test's own 120 s watchdog report its counters
+            kill -9 $pid 2>/dev/null || true
+          else
+            wait $pid; echo "test exited with code $?"
+          fi
+          cat hang-test-output.txt
+
       - name: Unit tests (native arm64)
-        run: ctest --test-dir build --output-on-failure --no-tests=error --timeout 900 2>&1 | tee ctest-arm64.txt
+        run: ctest --test-dir build --output-on-failure --no-tests=error --timeout 300 2>&1 | tee ctest-arm64.txt
 
       - name: Render-baseline summary (arm64 vs Linux x86_64 reference)
         if: always()
@@ -171,6 +189,8 @@ jobs:
           path: |
             ctest-arm64.txt
             latency-arm64.txt
+            hang-sample.txt
+            hang-test-output.txt
             build/Testing/Temporary/LastTest.log
           if-no-files-found: ignore
           retention-days: 14
@@ -348,7 +368,7 @@ jobs:
       - name: Unit tests under ASan
         env:
           ASAN_OPTIONS: detect_leaks=0:abort_on_error=1
-        run: ctest --test-dir build-asan --output-on-failure --no-tests=error --timeout 1800
+        run: ctest --test-dir build-asan --output-on-failure --no-tests=error --timeout 600
       - name: VST3 lifecycle host under ASan
         env:
           ASAN_OPTIONS: detect_leaks=0:abort_on_error=1
