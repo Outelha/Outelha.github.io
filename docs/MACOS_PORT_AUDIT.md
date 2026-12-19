@@ -99,11 +99,24 @@ or tone. The render-baseline test therefore compares fingerprints, not samples:
 | --- | --- | --- |
 | RMS of each 0.5 s window, per channel | ±0.75 dB | below a clearly audible level change (~1 dB) but far smaller than any broken effect, missing stage or wrong gain |
 | RMS of the first difference (brightness) | ±0.75 dB | catches tone/filter changes |
+| Brightness, presets with the **Resampler** on | ±4 dB | see below |
 | Peak | ±1.5 dB | peaks of feedback/random effects move more than RMS |
 | Windows below −70 dBFS in both | ignored | silence vs. near-silence |
 | Latency | exact | |
 | NaN / Inf | none allowed | |
 | Saved plugin state (arm64 vs x86_64) | byte-identical | parameter/state compatibility must be exact |
+
+**Measured before any Mac run** (Linux, Clang with FMA forced on, `-mfma -ffp-contract=fast`,
+the closest local stand-in for arm64 code generation, against the GCC baseline): worst window
+RMS 0.34 dB, worst brightness 0.04 dB on presets without the Resampler, worst peak 0.67 dB.
+The only larger differences were brightness changes of up to 2.6 dB on 4 Sound Lab presets,
+all with the Resampler on. Bisecting the "Echoed Arpeggio" preset: the two builds differ by
+−28 dB (relative to the signal) with the Resampler on and by −106 dB with only the Resampler
+switched off. Its sample clock (`phase >= 1.0f`) and bit quantiser (`std::round`) are hard
+decisions, so an ulp of difference moves a sample-and-hold instant or a quantisation step:
+the grain/aliasing pattern changes, the level does not. This is a legitimate compiler/CPU
+difference, not a port bug. Making it bit-exact would change the Resampler's sound on
+Windows too, so it was not done.
 
 The measured deviations of each run are printed in the CI log (`render baseline: …` line) and
 the arm64 vs x86_64 sample comparison is attached to every run (`macos-arch-compare`).

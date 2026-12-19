@@ -208,7 +208,7 @@ bool checkHostLatency (Host& host)
             for (int start = 0; start < n; start += blockSize)
             {
                 buffer.clear();
-                const auto len = std::min (blockSize, n - start);
+                const auto len = jmin (blockSize, n - start);
                 for (int i = 0; i < len; ++i)
                     for (int ch = 0; ch < 2; ++ch)
                         buffer.setSample (ch, i, in[static_cast<size_t> (start + i)]);

@@ -3,6 +3,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <random>
@@ -571,7 +572,8 @@ TEST_CASE_METHOD (JuceFixture, "Plugin: editor survives parameter changes from a
     });
     painter.startTimer (15);
 
-    std::atomic<bool> done { false };
+    std::atomic<bool> done { false }, stopRequested { false }, loopExited { false };
+    std::atomic<int> rounds { 0 };
     std::thread automation ([&] {
         juce::Random r (99);
         // At least 300 rounds, and keep going until the UI has rendered at least 10 times
@@ -580,15 +582,34 @@ TEST_CASE_METHOD (JuceFixture, "Plugin: editor survives parameter changes from a
         {
             for (auto* param : p.getParameters())
                 param->setValueNotifyingHost (r.nextFloat());
+            rounds = block + 1;
             juce::Thread::sleep (2);
         }
         done = true;
         // Let pending async UI updates drain, then leave the message loop.
         juce::Thread::sleep (200);
+        stopRequested = true;
         juce::MessageManager::getInstance()->stopDispatchLoop();
     });
 
+    // Diagnostic watchdog (macOS port): if the test hangs, say where before ctest kills it.
+    // automation rounds stuck + renders stuck = a deadlock between the parameter thread and
+    // the editor; stop requested but the loop still running = the dispatch loop did not quit.
+    std::thread watchdog ([&] {
+        for (int i = 0; i < 1200 && ! loopExited.load(); ++i)
+            juce::Thread::sleep (100);
+        if (! loopExited.load())
+        {
+            std::printf ("WATCHDOG: hang after 120 s: rounds=%d renders=%d done=%d stopRequested=%d loopExited=%d\n",
+                         rounds.load(), renders.load(), (int) done.load(), (int) stopRequested.load(), (int) loopExited.load());
+            std::fflush (stdout);
+            std::abort();
+        }
+    });
+
     juce::MessageManager::getInstance()->runDispatchLoop();
+    loopExited = true;
+    watchdog.join();
     automation.join();
     painter.stopTimer();
     CHECK (done);

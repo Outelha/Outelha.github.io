@@ -35,6 +35,13 @@ constexpr double windowSeconds = 0.5;
 constexpr double silentDb = -70.0;   // below this, both renders count as "silent"
 constexpr double rmsToleranceDb = 0.75;
 constexpr double peakToleranceDb = 1.5;
+// With the Resampler on, brightness gets a wider tolerance. Its sample clock (float phase
+// compared with 1.0) and its bit-depth quantiser (std::round) are hard decisions: an ulp of
+// difference upstream moves a sample-and-hold instant or a quantisation step, which changes
+// the aliasing/grain pattern (high-frequency content) but not the level. Measured on the
+// "Echoed Arpeggio" Lab preset: builds differ by -28 dB with the Resampler on and by -106 dB
+// with only the Resampler switched off.
+constexpr double resamplerBrightnessToleranceDb = 4.0;
 
 double toDb (double v) { return v > 1.0e-6 ? 20.0 * std::log10 (v) : -120.0; }
 
@@ -66,6 +73,7 @@ struct Fingerprint
     double peak = 0.0;
     int latency = 0;
     bool finite = true;
+    bool resampler = false;
 
     juce::var toVar() const
     {
@@ -94,6 +102,7 @@ void setParam (ShobeatsAudioProcessor& p, const juce::String& id, float value)
 Fingerprint render (int preset, double sr)
 {
     ShobeatsAudioProcessor p;
+    Fingerprint f;
     if (preset >= 0)
     {
         const auto& ps = p.getPresetManager().getPresets()[static_cast<size_t> (preset)];
@@ -108,6 +117,8 @@ Fingerprint render (int preset, double sr)
         setParam (p, "pitchSemitones", 7.0f);
         setParam (p, "pitchMix", 1.0f);
     }
+    if (auto* rs = p.getState().getRawParameterValue ("rsEnabled"))
+        f.resampler = rs->load() > 0.5f;
     p.setFallbackBpm (120.0);
     juce::AudioProcessor::BusesLayout layout;
     layout.inputBuses.add (juce::AudioChannelSet::stereo());
@@ -116,7 +127,6 @@ Fingerprint render (int preset, double sr)
     p.setRateAndBufferSizeDetails (sr, blockSize);
     p.prepareToPlay (sr, blockSize);
 
-    Fingerprint f;
     f.latency = p.getLatencySamples();
     const auto total = static_cast<int> (sr * seconds);
     const auto window = static_cast<int> (sr * windowSeconds);
@@ -234,8 +244,9 @@ TEST_CASE ("Render baseline: every preset and sample rate matches the 0.8 refere
     REQUIRE (stored != nullptr);
     REQUIRE (stored->getProperties().size() == cases.size());
 
-    Deviation rmsDev, diffDev, peakDev;
+    Deviation rmsDev, diffDev, rsDiffDev, peakDev;
     int failures = 0;
+    juce::StringArray report;
     for (const auto& c : cases)
     {
         INFO ("case " << c.key);
@@ -256,24 +267,29 @@ TEST_CASE ("Render baseline: every preset and sample rate matches the 0.8 refere
             {
                 const auto where = c.key + " ch" + juce::String (ch) + " window " + juce::String (w);
                 const bool okR = levelsMatch (f.rms[ch][w], (*r)[w], rmsToleranceDb, rmsDev, where);
-                const bool okD = levelsMatch (f.diff[ch][w], (*d)[w], rmsToleranceDb, diffDev, where);
+                const bool okD = levelsMatch (f.diff[ch][w], (*d)[w], f.resampler ? resamplerBrightnessToleranceDb : rmsToleranceDb,
+                                              f.resampler ? rsDiffDev : diffDev, where);
                 if (! okR || ! okD)
                 {
                     ++failures;
-                    UNSCOPED_INFO (where << ": rms " << f.rms[ch][w] << " vs " << static_cast<double> ((*r)[w])
-                                         << " dB, brightness " << f.diff[ch][w] << " vs " << static_cast<double> ((*d)[w]) << " dB");
+                    report.add (where + ": rms " + juce::String (f.rms[ch][w], 2) + " vs " + juce::String (static_cast<double> ((*r)[w]), 2)
+                                + " dB, brightness " + juce::String (f.diff[ch][w], 2) + " vs " + juce::String (static_cast<double> ((*d)[w]), 2) + " dB");
                 }
             }
         }
         if (! levelsMatch (f.peak, ref["peak"], peakToleranceDb, peakDev, c.key + " peak"))
         {
             ++failures;
-            UNSCOPED_INFO (c.key << ": peak " << f.peak << " vs " << static_cast<double> (ref["peak"]) << " dB");
+            report.add (c.key + ": peak " + juce::String (f.peak, 2) + " vs " + juce::String (static_cast<double> (ref["peak"]), 2) + " dB");
         }
     }
     // Printed in every CI log, so architecture-dependent differences are documented by the run itself.
-    std::printf ("render baseline: %d cases, worst window RMS deviation %.4f dB (%s), worst brightness deviation %.4f dB (%s), worst peak deviation %.4f dB (%s)\n",
+    std::printf ("render baseline: %d cases, worst window RMS deviation %.4f dB (%s), worst brightness deviation %.4f dB (%s), "
+                 "with Resampler on %.4f dB (%s), worst peak deviation %.4f dB (%s)\n",
                  cases.size(), rmsDev.worst, rmsDev.where.toRawUTF8(), diffDev.worst, diffDev.where.toRawUTF8(),
-                 peakDev.worst, peakDev.where.toRawUTF8());
+                 rsDiffDev.worst, rsDiffDev.where.toRawUTF8(), peakDev.worst, peakDev.where.toRawUTF8());
+    for (const auto& line : report)
+        std::printf ("render baseline mismatch: %s\n", line.toRawUTF8());
+    INFO (report.joinIntoString ("\n"));
     CHECK (failures == 0);
 }
