@@ -3,16 +3,18 @@
 namespace sfx::dsp
 {
 //==============================================================================
-void PitchShifter::prepare (double newSampleRate, int)
+void PitchShifter::prepare (double newSampleRate, int, float grainMs)
 {
     sampleRate = newSampleRate;
-    window = std::round (windowMs * 0.001f * static_cast<float> (sampleRate));
+    // An even window keeps the half-window delay, and so the latency, a whole number of samples.
+    latency = latencyFor (sampleRate, grainMs);
+    window = 2.0f * static_cast<float> (latency - 2);
     for (auto& l : lines)
         l.prepare (static_cast<std::size_t> (window) + 8);
     ratio.prepare (sampleRate, 30.0f);
     mix.prepare (sampleRate, 20.0f);
-    enabledGain.prepare (sampleRate, 15.0f);
     firstUpdate = true;
+    active = false;
     reset();
 }
 
@@ -20,8 +22,13 @@ void PitchShifter::reset() noexcept
 {
     for (auto& l : lines)
         l.reset();
+    restart();
+}
+
+void PitchShifter::restart() noexcept
+{
     phase = 0.0f;
-    for (auto* s : { &ratio, &mix, &enabledGain })
+    for (auto* s : { &ratio, &mix })
         s->snapToTarget();
 }
 
@@ -30,45 +37,47 @@ void PitchShifter::setParameters (const Parameters& p) noexcept
     const auto st = std::clamp (p.semitones, minSemitones, maxSemitones) + std::clamp (p.fineCents, -maxFineCents, maxFineCents) * 0.01f;
     ratio.setTarget (std::pow (2.0f, st / 12.0f));
     mix.setTarget (std::clamp (p.mix, 0.0f, 1.0f));
-    enabledGain.setTarget (p.enabled ? 1.0f : 0.0f);
     if (firstUpdate)
     {
-        for (auto* s : { &ratio, &mix, &enabledGain })
+        for (auto* s : { &ratio, &mix })
             s->snapToTarget();
         firstUpdate = false;
+    }
+    // Switching on or off changes the module's delay, so it is a hard switch with clean
+    // buffers. The plugin only switches while its output is faded to silence.
+    if (p.enabled != active)
+    {
+        active = p.enabled;
+        restart();
     }
 }
 
 void PitchShifter::process (float* const* channels, int numChannels, int numSamples) noexcept
 {
     numChannels = std::min (numChannels, maxChannels);
-    if (enabledGain.getTarget() == 0.0f && enabledGain.getCurrent() < 1.0e-6f)
+    if (! active)
     {
-        enabledGain.snapToTarget();
-        if (active)
-        {
-            reset();
-            active = false;
-        }
+        // Keep recording (output untouched) so a later switch-on has no silent gap.
+        for (int ch = 0; ch < numChannels; ++ch)
+            for (int i = 0; i < numSamples; ++i)
+                lines[static_cast<std::size_t> (ch)].push (channels[ch][i]);
         return;
     }
-    active = true;
 
-    const auto halfWindow = 0.5f * window;
+    const auto dryDelay = static_cast<std::size_t> (latency);
     for (int i = 0; i < numSamples; ++i)
     {
         const auto r = ratio.next();
-        const auto m = mix.next() * enabledGain.next();
+        const auto m = mix.next();
 
         // The read position slides by (1 - ratio) samples per sample relative to the writer.
-        // At unity the heads hold still at half a window (a pure delay, no comb filtering).
+        // Head 2 sits exactly on the dry delay at phase 0; at unity pitch the phase settles
+        // there, so 0 st is a pure delay of 'latency' samples (no comb filtering).
         if (std::abs (r - 1.0f) < 1.0e-5f)
-            phase += (0.5f - phase) * 0.002f; // settle gently on the single-head position
+            phase += (0.0f - (phase > 0.5f ? phase - 1.0f : phase)) * 0.002f;
         else
-        {
             phase += (1.0f - r) / window;
-            phase -= std::floor (phase);
-        }
+        phase -= std::floor (phase);
         const auto p2 = phase + 0.5f >= 1.0f ? phase - 0.5f : phase + 0.5f;
         const auto g1 = std::sin (pi * phase) * std::sin (pi * phase);
         const auto g2 = 1.0f - g1;
@@ -78,14 +87,10 @@ void PitchShifter::process (float* const* channels, int numChannels, int numSamp
         for (int ch = 0; ch < numChannels; ++ch)
         {
             auto& line = lines[static_cast<std::size_t> (ch)];
-            const auto in = channels[ch][i];
-            line.push (in);
+            line.push (channels[ch][i]);
             const auto wet = g1 * line.readCubic (d1) + g2 * line.readCubic (d2);
-            const auto dry = line.readLinear (2.0f + halfWindow); // aligned with the wet path
-            const auto out = dry + m * (wet - dry);
-            // While switching on/off, fade between the undelayed input and the module output.
-            const auto e = enabledGain.getCurrent();
-            channels[ch][i] = e >= 1.0f ? out : in + e * (out - in);
+            const auto dry = line.readInteger (dryDelay);
+            channels[ch][i] = dry + m * (wet - dry);
         }
     }
 }

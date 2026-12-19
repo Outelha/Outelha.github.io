@@ -41,6 +41,33 @@ ShobeatsAudioProcessor::ShobeatsAudioProcessor()
       modulation (state)
 {
     presetManager = std::make_unique<PresetManager> (*this);
+    startTimer (50);
+}
+
+ShobeatsAudioProcessor::~ShobeatsAudioProcessor()
+{
+    stopTimer();
+}
+
+bool ShobeatsAudioProcessor::pitchParameterOn() const noexcept
+{
+    // The stored value (never modulated), safe to read on the message thread.
+    return params.getRaw (static_cast<size_t> (SFX_INDEX (ParamID::pitchEnabled))) > 0.5f;
+}
+
+int ShobeatsAudioProcessor::getExpectedLatencySamples() const noexcept
+{
+    return getBaseLatencySamples() + (pitchParameterOn() ? getPitchLatencySamples() : 0);
+}
+
+void ShobeatsAudioProcessor::updateReportedLatency()
+{
+    if (! prepared.load (std::memory_order_acquire))
+        return;
+    const auto expected = getExpectedLatencySamples();
+    reportedLatency.store (expected, std::memory_order_relaxed);
+    if (getLatencySamples() != expected)
+        setLatencySamples (expected);
 }
 
 void ShobeatsAudioProcessor::setCurrentPresetLabel (const juce::String& name, const juce::String& category)
@@ -75,8 +102,16 @@ void ShobeatsAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlo
         juce::dsp::Oversampling<float>::filterHalfBandPolyphaseIIR, true, true);
     oversampling->initProcessing (static_cast<size_t> (maxChunkSize));
 
-    const auto latency = static_cast<int> (std::lround (oversampling->getLatencyInSamples()));
+    const auto base = static_cast<int> (std::lround (oversampling->getLatencyInSamples()));
+    const auto pitchDelay = dsp::PitchShifter::latencyFor (sampleRate);
+    baseLatency.store (base, std::memory_order_relaxed);
+    pitchLatency.store (pitchDelay, std::memory_order_relaxed);
+    pitchEngaged = pitchParameterOn();
+    const auto latency = base + (pitchEngaged ? pitchDelay : 0);
+    processingLatency.store (latency, std::memory_order_relaxed);
+    reportedLatency.store (latency, std::memory_order_relaxed);
     setLatencySamples (latency);
+    const auto maxLatency = static_cast<size_t> (base + pitchDelay);
 
     const auto osRate = sampleRate * static_cast<double> (oversampling->getOversamplingFactor());
     saturation.prepare (osRate, preparedChannels);
@@ -100,9 +135,9 @@ void ShobeatsAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlo
 
     dryBuffer.setSize (2, maxChunkSize, false, true, false);
     for (auto& d : dryDelay)
-        d.prepare (static_cast<size_t> (latency) + 1);
+        d.prepare (maxLatency + 1);
     for (auto& d : bypassDelay)
-        d.prepare (static_cast<size_t> (latency) + 1);
+        d.prepare (maxLatency + 1);
 
     fadeOutLength = std::max (1, static_cast<int> (sampleRate * fadeOutSeconds));
     fadeInLength = std::max (1, static_cast<int> (sampleRate * fadeInSeconds));
@@ -126,6 +161,9 @@ void ShobeatsAudioProcessor::releaseResources()
 void ShobeatsAudioProcessor::reset()
 {
     resetEffects();
+    pitch.reset();
+    for (auto& d : dryDelay)
+        d.reset();
     for (auto& d : bypassDelay)
         d.reset();
 }
@@ -142,12 +180,14 @@ void ShobeatsAudioProcessor::resetEffects() noexcept
     reverse.reset();
     delay.reset();
     reverb.reset();
-    pitch.reset();
+    pitch.restart(); // its input history is not a tail: keeping it avoids a 23 ms gap
     equalizer.reset();
     stereoWidth.reset();
     modulation.reset();
-    for (auto& d : dryDelay)
-        d.reset();
+    // The dry path is cleared as in 0.7, except while Pitch delays it (same reason as above).
+    if (! pitchEngaged)
+        for (auto& d : dryDelay)
+            d.reset();
 }
 
 double ShobeatsAudioProcessor::getTailLengthSeconds() const
@@ -299,7 +339,7 @@ void ShobeatsAudioProcessor::updateDspParameters (double bpm) noexcept
     reverb.setParameters (rbp);
 
     dsp::PitchShifter::Parameters pp;
-    pp.enabled = p.on (SFX_INDEX (ParamID::pitchEnabled));
+    pp.enabled = pitchEngaged; // follows the parameter at the next silent switch (processChunk)
     pp.semitones = p.get (SFX_INDEX (ParamID::pitchSemitones));
     pp.fineCents = p.get (SFX_INDEX (ParamID::pitchFine));
     pp.mix = p.get (SFX_INDEX (ParamID::pitchMix));
@@ -368,8 +408,8 @@ void ShobeatsAudioProcessor::processChunk (juce::dsp::AudioBlock<float> block) n
     for (size_t ch = 0; ch < block.getNumChannels(); ++ch)
         LevelMeters::update (meters.input[ch], blockPeak (block, ch));
 
-    // Dry copy for the global mix, aligned with the (constant) oversampling latency.
-    const auto latency = static_cast<size_t> (getLatencySamples());
+    // Dry copy for the global mix, aligned with the delay the wet path has now.
+    const auto latency = static_cast<size_t> (processingLatency.load (std::memory_order_relaxed));
     for (int ch = 0; ch < numChannels; ++ch)
     {
         auto& line = dryDelay[static_cast<size_t> (ch)];
@@ -387,7 +427,9 @@ void ShobeatsAudioProcessor::processChunk (juce::dsp::AudioBlock<float> block) n
     if (fade != Fade::out)
     {
         const bool requested = transitionRequested.exchange (false);
-        if (requested || chainOrder.get() != activeOrder)
+        // Switching Pitch on or off changes the delay of the whole signal, so it is done in
+        // silence too: without the fade the timing would jump (a click or a doubled note).
+        if (requested || chainOrder.get() != activeOrder || pitchParameterOn() != pitchEngaged)
         {
             resetAtSwitch = resetAtSwitch || resetRequested.exchange (false);
             fade = Fade::out;
@@ -455,6 +497,17 @@ void ShobeatsAudioProcessor::processChunk (juce::dsp::AudioBlock<float> block) n
     if (fade == Fade::out && fadeRemaining == 0)
     {
         activeOrder = chainOrder.get();
+        if (pitchParameterOn() != pitchEngaged)
+        {
+            pitchEngaged = ! pitchEngaged;
+            dsp::PitchShifter::Parameters pp;
+            pp.enabled = pitchEngaged;
+            pp.semitones = params.getAt (SFX_INDEX (ParamID::pitchSemitones));
+            pp.fineCents = params.getAt (SFX_INDEX (ParamID::pitchFine));
+            pp.mix = params.getAt (SFX_INDEX (ParamID::pitchMix));
+            pitch.setParameters (pp);
+            processingLatency.store (getBaseLatencySamples() + (pitchEngaged ? getPitchLatencySamples() : 0), std::memory_order_relaxed);
+        }
         if (resetAtSwitch)
         {
             resetEffects();
@@ -541,7 +594,7 @@ void ShobeatsAudioProcessor::processBlockBypassed (juce::AudioBuffer<float>& buf
         return; // the latency-compensation delay is not allocated yet; dry audio passes through
 
     // Delay the dry signal by the reported latency so bypassing does not shift timing.
-    const auto latency = static_cast<size_t> (getLatencySamples());
+    const auto latency = static_cast<size_t> (reportedLatency.load (std::memory_order_relaxed));
     const auto channels = std::min (buffer.getNumChannels(), 2);
     for (int ch = 0; ch < channels; ++ch)
     {
@@ -585,6 +638,9 @@ void ShobeatsAudioProcessor::setStateInformation (const void* data, int sizeInBy
     state.replaceState (tree);
     presetManager->setCurrentLabel (tree.getProperty (presetNameProperty).toString(),
                                     tree.getProperty (presetCategoryProperty).toString());
+    // Hosts read the latency right after restoring a project: report the Pitch delay now.
+    if (juce::MessageManager::existsAndIsCurrentThread())
+        updateReportedLatency();
 }
 } // namespace sfx
 

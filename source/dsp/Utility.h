@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cmath>
+
 #include "DspCommon.h"
 
 #include <array>
@@ -33,22 +35,36 @@ public:
         float mix = 1.0f;
     };
 
-    void prepare (double sampleRate, int numChannels);
+    // grainMs is the length of one grain window; the default is the shipped 46 ms.
+    // Other values are only used by the latency/quality evaluation tool.
+    void prepare (double sampleRate, int numChannels, float grainMs = windowMs);
+    // Clears the input history too (host reset). restart() keeps it: the module always records
+    // its input, so switching it on resumes the delayed signal at once instead of after a gap.
     void reset() noexcept;
+    void restart() noexcept;
     void setParameters (const Parameters& p) noexcept;
     void process (float* const* channels, int numChannels, int numSamples) noexcept;
 
     float getWindowSamples() const noexcept { return window; }
     bool isActive() const noexcept { return active; }
 
+    // Exact delay of the module while it is enabled (dry and wet are aligned to it);
+    // 0 while disabled. The plugin reports it to the host.
+    int getLatencySamples() const noexcept { return latency; }
+    static int latencyFor (double sampleRate, float grainMs = windowMs) noexcept
+    {
+        return 2 + static_cast<int> (std::lround (0.5 * grainMs * 0.001 * sampleRate));
+    }
+
 private:
     static constexpr int maxChannels = 2;
     double sampleRate = 44100.0;
     float window = 2048.0f;
+    int latency = 1026;
     float phase = 0.0f;
     bool active = false, firstUpdate = true;
     std::array<DelayLine, maxChannels> lines;
-    Smoother ratio, mix, enabledGain;
+    Smoother ratio, mix;
 };
 
 //==============================================================================

@@ -35,7 +35,8 @@ struct LevelMeters
     static float take (std::atomic<float>& slot) noexcept { return slot.exchange (0.0f, std::memory_order_relaxed); }
 };
 
-class ShobeatsAudioProcessor final : public juce::AudioProcessor
+class ShobeatsAudioProcessor final : public juce::AudioProcessor,
+                                     private juce::Timer
 {
 public:
     // Saturation runs at 4x to keep aliasing out of the audible band.
@@ -43,7 +44,7 @@ public:
     static constexpr double defaultBpm = 120.0;
 
     ShobeatsAudioProcessor();
-    ~ShobeatsAudioProcessor() override = default;
+    ~ShobeatsAudioProcessor() override;
 
     void prepareToPlay (double sampleRate, int samplesPerBlock) override;
     void releaseResources() override;
@@ -104,6 +105,19 @@ public:
 
     static constexpr double fadeOutSeconds = 0.008, fadeInSeconds = 0.04;
 
+    // Latency (0.8): the 4x oversampler always adds a few samples; the Pitch module adds
+    // PitchShifter::latencyFor() while it is switched on. The value reported to the host
+    // follows the Pitch switch; it is updated on the message thread (never the audio thread).
+    int getBaseLatencySamples() const noexcept { return baseLatency.load (std::memory_order_relaxed); }
+    int getPitchLatencySamples() const noexcept { return pitchLatency.load (std::memory_order_relaxed); }
+    // Latency that matches the current parameter values.
+    int getExpectedLatencySamples() const noexcept;
+    // Delay the audio thread currently applies (follows the Pitch switch after a short fade).
+    int getProcessingLatencySamples() const noexcept { return processingLatency.load (std::memory_order_relaxed); }
+    // Message thread: report the expected latency to the host if it changed. Called by a
+    // timer, after loading a state and in prepareToPlay(); public for tests.
+    void updateReportedLatency();
+
 private:
     void updateDspParameters (double bpm) noexcept;
     void processChunk (juce::dsp::AudioBlock<float> block) noexcept;
@@ -135,6 +149,11 @@ private:
     // before that (FL Studio does: see juce_audio_plugin_client_VST3.cpp); until then
     // audio passes through untouched. Resources stay allocated after releaseResources().
     std::atomic<bool> prepared { false };
+
+    void timerCallback() override { updateReportedLatency(); }
+    std::atomic<int> baseLatency { 0 }, pitchLatency { 0 }, processingLatency { 0 }, reportedLatency { 0 };
+    bool pitchEngaged = false; // audio thread: Pitch delay currently in the signal path
+    bool pitchParameterOn() const noexcept;
 
     std::unique_ptr<juce::dsp::Oversampling<float>> oversampling;
     int maxChunkSize = 512;
