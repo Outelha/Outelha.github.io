@@ -1,0 +1,447 @@
+name: macOS build
+
+# Universal (arm64 + x86_64) VST3 + Audio Unit build of SHOBEATS FX, validated natively on
+# Apple Silicon AND Intel runners, then packaged (zip + pkg). The Windows workflow is separate
+# and unchanged.
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash   # bash -eo pipefail: a failing command before "| tee" fails the step
+
+env:
+  PLUGIN_NAME: ShobeatsFX
+  PLUGINVAL_VERSION: v1.0.4
+  # Xcode pinned when present on the runner image; otherwise the image default is used and printed.
+  PREFERRED_XCODE: /Applications/Xcode_16.4.app
+  MACOSX_DEPLOYMENT_TARGET: "11.0"
+
+jobs:
+  # -----------------------------------------------------------------------------------------
+  build:
+    name: Build universal Release (VST3 + AU) and run unit tests (arm64)
+    runs-on: macos-15
+    timeout-minutes: 90
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - name: Checkout exact commit (with pinned JUCE and Catch2 submodules)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          submodules: recursive
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Select and show toolchain
+        run: |
+          if [ -d "$PREFERRED_XCODE" ]; then sudo xcode-select -s "$PREFERRED_XCODE"; fi
+          xcode-select -p
+          xcodebuild -version
+          clang --version | head -1
+          xcrun --show-sdk-version
+          cmake --version | head -1
+          sw_vers
+          uname -m
+          git submodule status
+          command -v ninja || brew install ninja
+
+      - name: Configure (Ninja, Release, universal)
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0 \
+            -DSHOBEATS_BUILD_TESTS=ON
+          grep -E "CMAKE_OSX_(ARCHITECTURES|DEPLOYMENT_TARGET)" build/CMakeCache.txt
+
+      - name: Build
+        run: cmake --build build --parallel
+
+      - name: Locate bundles
+        id: bundle
+        run: |
+          vst3="$PWD/build/${PLUGIN_NAME}_artefacts/Release/VST3/${PLUGIN_NAME}.vst3"
+          au="$PWD/build/${PLUGIN_NAME}_artefacts/Release/AU/${PLUGIN_NAME}.component"
+          test -d "$vst3" && test -d "$au"
+          echo "vst3=$vst3" >> "$GITHUB_OUTPUT"
+          echo "au=$au" >> "$GITHUB_OUTPUT"
+          find "$vst3" "$au" -print | sed "s|$PWD/||"
+
+      - name: Architecture check (lipo / file) on every Mach-O in the bundles and tools
+        run: |
+          set -e
+          fail=0
+          while IFS= read -r f; do
+            if file "$f" | grep -q "Mach-O"; then
+              archs=$(lipo -archs "$f")
+              echo "$archs  ${f#$PWD/}"
+              case " $archs " in *" arm64 "*) ;; *) fail=1 ;; esac
+              case " $archs " in *" x86_64 "*) ;; *) fail=1 ;; esac
+            fi
+          done < <(find "${{ steps.bundle.outputs.vst3 }}" "${{ steps.bundle.outputs.au }}" -type f)
+          file "${{ steps.bundle.outputs.vst3 }}/Contents/MacOS/${PLUGIN_NAME}"
+          file "${{ steps.bundle.outputs.au }}/Contents/MacOS/${PLUGIN_NAME}"
+          for a in arm64 x86_64; do
+            echo "== minimum macOS of the $a slice"
+            otool -arch $a -l "${{ steps.bundle.outputs.vst3 }}/Contents/MacOS/${PLUGIN_NAME}" | grep -A4 LC_BUILD_VERSION | grep -E "minos|sdk"
+          done
+          test $fail = 0 || { echo "a binary is not universal (arm64 + x86_64)"; exit 1; }
+
+      - name: Plugin metadata (version, vendor, identifiers)
+        id: meta
+        run: |
+          version=$(sed -nE 's/^project\(\$\{PRODUCT_NAME\} VERSION ([0-9.]+).*/\1/p' CMakeLists.txt)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          for b in "${{ steps.bundle.outputs.vst3 }}" "${{ steps.bundle.outputs.au }}"; do
+            plist="$b/Contents/Info.plist"
+            echo "== $(basename "$b")"
+            plutil -p "$plist"
+            v=$(plutil -extract CFBundleShortVersionString raw "$plist")
+            id=$(plutil -extract CFBundleIdentifier raw "$plist")
+            test "$v" = "$version" || { echo "bundle version $v != project version $version"; exit 1; }
+            test "$id" = "com.shobeats.shobeatsfx" || { echo "unexpected bundle id $id"; exit 1; }
+          done
+          au_plist="${{ steps.bundle.outputs.au }}/Contents/Info.plist"
+          test "$(plutil -extract AudioComponents.0.type raw "$au_plist")" = aufx
+          test "$(plutil -extract AudioComponents.0.subtype raw "$au_plist")" = Shfx
+          test "$(plutil -extract AudioComponents.0.manufacturer raw "$au_plist")" = Shbt
+          echo "AU component: aufx / Shfx / Shbt, name: $(plutil -extract AudioComponents.0.name raw "$au_plist")"
+          mi="${{ steps.bundle.outputs.vst3 }}/Contents/Resources/moduleinfo.json"
+          if [ -f "$mi" ]; then cat "$mi"; else echo "::warning::VST3 moduleinfo.json was not generated (optional for VST3 hosts)"; fi
+
+      - name: Ad-hoc sign bundles (development; required to load on Apple Silicon)
+        run: |
+          for b in "${{ steps.bundle.outputs.vst3 }}" "${{ steps.bundle.outputs.au }}"; do
+            codesign --force --sign - --timestamp=none "$b"
+            codesign --verify --strict --verbose=2 "$b"
+          done
+
+      - name: Unit tests (native arm64)
+        run: ctest --test-dir build --output-on-failure --no-tests=error --timeout 900 2>&1 | tee ctest-arm64.txt
+
+      - name: Render-baseline summary (arm64 vs Linux x86_64 reference)
+        if: always()
+        run: grep -h "render baseline:" build/Testing/Temporary/LastTest.log || true
+
+      - name: Latency table (reported vs measured, 4 sample rates)
+        run: |
+          bench=$(find build/tools/cpu_bench -type f -perm -u+x -name shobeats_cpu_bench | head -1)
+          "$bench" --latency | tee latency-arm64.txt
+          awk 'NR>1 && $3!=$4 {bad=1} END {exit bad}' latency-arm64.txt
+
+      - name: Stage build outputs for the validation jobs
+        run: |
+          mkdir -p stage/plugins stage/tools
+          ditto "${{ steps.bundle.outputs.vst3 }}" stage/plugins/${PLUGIN_NAME}.vst3
+          ditto "${{ steps.bundle.outputs.au }}" stage/plugins/${PLUGIN_NAME}.component
+          for t in shobeats_lifecycle_host shobeats_cpu_bench shobeats_compat_render; do
+            f=$(find build/tools -type f -perm -u+x -name "$t" | head -1)
+            ditto "$f" "stage/tools/$t"
+          done
+          for t in shobeats_dsp_tests shobeats_plugin_tests; do
+            ditto "$(find build/tests -type f -perm -u+x -name "$t" | head -1)" "stage/tools/$t"
+          done
+          tar -czf macos-build.tar.gz -C stage .
+
+      - name: Upload build outputs (internal, for validation jobs)
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-build-internal
+          path: macos-build.tar.gz
+          retention-days: 3
+          if-no-files-found: error
+
+      - name: Upload test logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-test-logs-arm64
+          path: |
+            ctest-arm64.txt
+            latency-arm64.txt
+            build/Testing/Temporary/LastTest.log
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # -----------------------------------------------------------------------------------------
+  validate:
+    name: Validate on ${{ matrix.arch }} (tests, pluginval, auval, lifecycle, latency)
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 75
+    steps:
+      - name: Checkout (fixtures for the tests)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos-build-internal
+
+      - name: Unpack and confirm native architecture
+        run: |
+          mkdir -p stage && tar -xzf macos-build.tar.gz -C stage
+          test "$(uname -m)" = "${{ matrix.arch }}"
+          sw_vers
+          lipo -archs stage/plugins/${PLUGIN_NAME}.vst3/Contents/MacOS/${PLUGIN_NAME}
+
+      - name: Unit tests on this architecture (same universal binaries, native slice)
+        run: |
+          # The test binaries were built in the same workspace path, so their fixture paths resolve here.
+          stage/tools/shobeats_dsp_tests --reporter compact 2>&1 | tail -3
+          stage/tools/shobeats_plugin_tests --reporter compact 2>&1 | tee plugin-tests-${{ matrix.arch }}.txt | tail -5
+          stage/tools/shobeats_plugin_tests "[render-baseline]" -s 2>&1 | grep "render baseline:" | tee render-baseline-${{ matrix.arch }}.txt
+
+      - name: Latency table on this architecture
+        run: |
+          stage/tools/shobeats_cpu_bench --latency | tee latency-${{ matrix.arch }}.txt
+          awk 'NR>1 && $3!=$4 {bad=1} END {exit bad}' latency-${{ matrix.arch }}.txt
+
+      - name: Install for the current user (validation only)
+        run: |
+          mkdir -p ~/Library/Audio/Plug-Ins/VST3 ~/Library/Audio/Plug-Ins/Components
+          ditto stage/plugins/${PLUGIN_NAME}.vst3 ~/Library/Audio/Plug-Ins/VST3/${PLUGIN_NAME}.vst3
+          ditto stage/plugins/${PLUGIN_NAME}.component ~/Library/Audio/Plug-Ins/Components/${PLUGIN_NAME}.component
+          killall -9 AudioComponentRegistrar 2>/dev/null || true
+          sleep 3
+
+      - name: auval (Apple Audio Unit validation)
+        run: |
+          auval -a 2>&1 | grep -i "Shbt" || true
+          auval -strict -v aufx Shfx Shbt 2>&1 | tee auval-${{ matrix.arch }}.txt | tail -40
+          grep -q "AU VALIDATION SUCCEEDED" auval-${{ matrix.arch }}.txt
+
+      - name: Get pluginval
+        run: |
+          curl -sSL -o pluginval.zip "https://github.com/Tracktion/pluginval/releases/download/${PLUGINVAL_VERSION}/pluginval_macOS.zip"
+          unzip -q pluginval.zip -d pluginval
+          pv=$(find pluginval -type f -path "*Contents/MacOS/pluginval" | head -1)
+          lipo -archs "$pv"
+          echo "PLUGINVAL=$PWD/$pv" >> "$GITHUB_ENV"
+
+      - name: pluginval VST3, strictness 10 (two fresh passes)
+        run: |
+          mkdir -p pluginval-logs
+          for pass in 1 2; do
+            "$PLUGINVAL" --strictness-level 10 --verbose --validate-in-process --output-dir pluginval-logs \
+              --validate ~/Library/Audio/Plug-Ins/VST3/${PLUGIN_NAME}.vst3 > pluginval-vst3-${{ matrix.arch }}-$pass.txt 2>&1 \
+              || { tail -80 pluginval-vst3-${{ matrix.arch }}-$pass.txt; exit 1; }
+            tail -5 pluginval-vst3-${{ matrix.arch }}-$pass.txt
+          done
+
+      - name: pluginval AU, strictness 10
+        run: |
+          "$PLUGINVAL" --strictness-level 10 --verbose --validate-in-process --output-dir pluginval-logs \
+            --validate ~/Library/Audio/Plug-Ins/Components/${PLUGIN_NAME}.component > pluginval-au-${{ matrix.arch }}.txt 2>&1 \
+            || { tail -80 pluginval-au-${{ matrix.arch }}.txt; exit 1; }
+          tail -5 pluginval-au-${{ matrix.arch }}.txt
+
+      - name: Lifecycle stress + host-visible latency, VST3
+        run: stage/tools/shobeats_lifecycle_host ~/Library/Audio/Plug-Ins/VST3/${PLUGIN_NAME}.vst3 1 2>&1 | tee lifecycle-vst3-${{ matrix.arch }}.txt | grep -E "===|latency|ERROR|COMPLETED"
+
+      - name: Lifecycle stress + host-visible latency, AU
+        run: stage/tools/shobeats_lifecycle_host ~/Library/Audio/Plug-Ins/Components/${PLUGIN_NAME}.component 1 2>&1 | tee lifecycle-au-${{ matrix.arch }}.txt | grep -E "===|latency|ERROR|COMPLETED"
+
+      - name: Deterministic renders of every preset (for the cross-architecture comparison)
+        run: |
+          stage/tools/shobeats_compat_render renders-${{ matrix.arch }}
+          ls renders-${{ matrix.arch }} | wc -l
+
+      - name: Upload validation logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-validation-${{ matrix.arch }}
+          path: |
+            plugin-tests-*.txt
+            render-baseline-*.txt
+            latency-*.txt
+            auval-*.txt
+            pluginval-*.txt
+            pluginval-logs
+            lifecycle-*.txt
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Upload renders
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-renders-${{ matrix.arch }}
+          path: renders-${{ matrix.arch }}
+          retention-days: 3
+
+  # -----------------------------------------------------------------------------------------
+  arch-compare:
+    name: Compare arm64 and x86_64 renders
+    needs: validate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: macos-renders-*
+      - name: Compare (report numerical differences; fail on NaN/Inf, length or state mismatch)
+        run: |
+          python3 -m pip install --quiet numpy
+          python3 -I tools/compare_renders.py macos-renders-arm64 macos-renders-x86_64 | tee arch-compare.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-arch-compare
+          path: arch-compare.md
+          retention-days: 14
+
+  # -----------------------------------------------------------------------------------------
+  asan:
+    name: AddressSanitizer (arm64 Debug-info build, tests + VST3 lifecycle)
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          submodules: recursive
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Toolchain
+        run: |
+          if [ -d "$PREFERRED_XCODE" ]; then sudo xcode-select -s "$PREFERRED_XCODE"; fi
+          xcodebuild -version
+          command -v ninja || brew install ninja
+      - name: Configure (RelWithDebInfo + ASan, native arm64 only)
+        run: |
+          cmake -S . -B build-asan -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_C_FLAGS="-fsanitize=address -fno-omit-frame-pointer" \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address -fno-omit-frame-pointer" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address" \
+            -DCMAKE_SHARED_LINKER_FLAGS="-fsanitize=address" \
+            -DCMAKE_MODULE_LINKER_FLAGS="-fsanitize=address"
+      - name: Build
+        run: cmake --build build-asan --parallel
+      - name: Unit tests under ASan
+        env:
+          ASAN_OPTIONS: detect_leaks=0:abort_on_error=1
+        run: ctest --test-dir build-asan --output-on-failure --no-tests=error --timeout 1800
+      - name: VST3 lifecycle host under ASan
+        env:
+          ASAN_OPTIONS: detect_leaks=0:abort_on_error=1
+        run: |
+          hostExe=$(find build-asan/tools -type f -perm -u+x -name shobeats_lifecycle_host | head -1)
+          bundle=$(find build-asan -type d -name ${PLUGIN_NAME}.vst3 -path "*VST3*" | head -1)
+          codesign --force --sign - "$bundle"
+          "$hostExe" "$bundle" 1 2>&1 | grep -E "===|latency|ERROR|COMPLETED"
+
+  # -----------------------------------------------------------------------------------------
+  package:
+    name: Package (zip + pkg), install / reinstall / uninstall test
+    needs: [build, validate]
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos-build-internal
+      - name: Unpack
+        run: mkdir -p stage && tar -xzf macos-build.tar.gz -C stage
+      - name: Build zip and pkg (signed + notarized only if Apple credentials are configured)
+        env:
+          MAC_APPLICATION_P12_B64: ${{ secrets.MAC_APPLICATION_P12_B64 }}
+          MAC_INSTALLER_P12_B64: ${{ secrets.MAC_INSTALLER_P12_B64 }}
+          MAC_CERTIFICATE_PASSWORD: ${{ secrets.MAC_CERTIFICATE_PASSWORD }}
+          MAC_APPLICATION_IDENTITY: ${{ secrets.MAC_APPLICATION_IDENTITY }}
+          MAC_INSTALLER_IDENTITY: ${{ secrets.MAC_INSTALLER_IDENTITY }}
+          MAC_NOTARY_P8_B64: ${{ secrets.MAC_NOTARY_P8_B64 }}
+          MAC_NOTARY_KEY_ID: ${{ secrets.MAC_NOTARY_KEY_ID }}
+          MAC_NOTARY_ISSUER_ID: ${{ secrets.MAC_NOTARY_ISSUER_ID }}
+        run: |
+          bash packaging/macos/package.sh stage/plugins/${PLUGIN_NAME}.vst3 stage/plugins/${PLUGIN_NAME}.component \
+            "${{ needs.build.outputs.version }}" dist
+      - name: Verify zip contents (bundles intact, executable bits kept)
+        run: |
+          mkdir -p zipcheck && ditto -x -k dist/*.zip zipcheck
+          root=$(find zipcheck -maxdepth 1 -mindepth 1 -type d | head -1)
+          ls -la "$root"
+          for b in "$root/${PLUGIN_NAME}.vst3" "$root/${PLUGIN_NAME}.component"; do
+            test -x "$b/Contents/MacOS/${PLUGIN_NAME}"
+            lipo -archs "$b/Contents/MacOS/${PLUGIN_NAME}"
+            codesign --verify --strict "$b"
+          done
+          test -f "$root/INSTALL.txt" && test -f "$root/VERSION.txt" && test -x "$root/uninstall.sh"
+          cat "$root/VERSION.txt"
+      - name: Install, reinstall, uninstall (system folders on this throw-away runner)
+        run: bash packaging/macos/test_install.sh dist/*.pkg packaging/macos/uninstall.sh
+      - name: auval after a real pkg install to /Library
+        run: |
+          sudo installer -pkg dist/*.pkg -target / | tail -1
+          killall -9 AudioComponentRegistrar 2>/dev/null || true
+          sleep 3
+          auval -v aufx Shfx Shbt 2>&1 | tail -3
+      - name: Zip each bundle on its own (GitHub artifacts drop the executable bit; ditto keeps it)
+        run: |
+          mkdir -p bundles
+          ditto -c -k --keepParent stage/plugins/${PLUGIN_NAME}.vst3 bundles/${PLUGIN_NAME}-${{ needs.build.outputs.version }}-VST3-macOS-Universal.zip
+          ditto -c -k --keepParent stage/plugins/${PLUGIN_NAME}.component bundles/${PLUGIN_NAME}-${{ needs.build.outputs.version }}-AU-macOS-Universal.zip
+          shasum -a 256 dist/*.zip dist/*.pkg bundles/*.zip | tee SHA256SUMS.txt
+      - name: Upload VST3 (universal)
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.PLUGIN_NAME }}-${{ needs.build.outputs.version }}-VST3-macOS-Universal
+          path: bundles/*VST3*.zip
+          if-no-files-found: error
+          retention-days: 30
+      - name: Upload AU (universal)
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.PLUGIN_NAME }}-${{ needs.build.outputs.version }}-AU-macOS-Universal
+          path: bundles/*AU*.zip
+          if-no-files-found: error
+          retention-days: 30
+      - name: Upload zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: SHOBEATS-FX-${{ needs.build.outputs.version }}-macOS-Universal-zip
+          path: dist/*.zip
+          if-no-files-found: error
+          retention-days: 30
+      - name: Upload pkg
+        uses: actions/upload-artifact@v4
+        with:
+          name: SHOBEATS-FX-${{ needs.build.outputs.version }}-macOS-Universal-pkg
+          path: |
+            dist/*.pkg
+            dist/SIGNING_STATUS.txt
+            SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30

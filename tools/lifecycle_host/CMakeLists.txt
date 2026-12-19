@@ -16,3 +16,9 @@ target_link_libraries(shobeats_lifecycle_host PRIVATE
     juce::juce_recommended_warning_flags)
 
 add_dependencies(shobeats_lifecycle_host ${PRODUCT_NAME}_VST3)
+
+if(APPLE)
+    # On macOS the same host can also load the Audio Unit (pass the .component path).
+    target_compile_definitions(shobeats_lifecycle_host PRIVATE JUCE_PLUGINHOST_AU=1)
+    add_dependencies(shobeats_lifecycle_host ${PRODUCT_NAME}_AU)
+endif()

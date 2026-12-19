@@ -25,7 +25,16 @@ juce::StringArray PresetManager::factoryCategories()
 
 juce::File PresetManager::defaultUserDirectory()
 {
-    return juce::File::getSpecialLocation (juce::File::userApplicationDataDirectory)
+    // Windows: %APPDATA%\SHOBEATS\SHOBEATS FX\Presets (unchanged since 0.7).
+    // macOS:   ~/Library/Application Support/SHOBEATS/SHOBEATS FX/Presets. JUCE's
+    //          userApplicationDataDirectory is ~/Library on macOS, so the Application Support
+    //          folder is added here. Imported/, Approved/ and curation.json sit next to Presets/
+    //          exactly as on Windows, so the folder layout is the same on both systems.
+    auto base = juce::File::getSpecialLocation (juce::File::userApplicationDataDirectory);
+#if JUCE_MAC
+    base = base.getChildFile ("Application Support");
+#endif
+    return base
         .getChildFile ("SHOBEATS")
         .getChildFile ("SHOBEATS FX")
         .getChildFile ("Presets");

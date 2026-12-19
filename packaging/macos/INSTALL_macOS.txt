@@ -1,0 +1,33 @@
+SHOBEATS FX __VERSION__ for macOS (Universal: Apple Silicon arm64 + Intel x86_64)
+Formats: VST3 (ShobeatsFX.vst3) and Audio Unit (ShobeatsFX.component)
+Build: __BUILD_LABEL__
+
+INSTALL WITH THE PACKAGE (recommended)
+  Open SHOBEATS-FX-__VERSION__-macOS-Universal.pkg and follow the steps.
+  It installs:
+    /Library/Audio/Plug-Ins/VST3/ShobeatsFX.vst3
+    /Library/Audio/Plug-Ins/Components/ShobeatsFX.component
+
+INSTALL BY HAND (this zip)
+  1. Quit your DAW.
+  2. In Finder choose Go > Go to Folder... and enter /Library/Audio/Plug-Ins/
+  3. Copy ShobeatsFX.vst3 into the VST3 folder and ShobeatsFX.component into the
+     Components folder (copy the whole bundles; macOS asks for your password).
+  4. Open your DAW and rescan plugins (Logic Pro checks Audio Units at start-up).
+
+YOUR PRESETS
+  ~/Library/Application Support/SHOBEATS/SHOBEATS FX/
+    Presets/   your own presets
+    Imported/  presets brought in with Import (.zip, .fwd, .fmod)
+    Approved/  approved Sound Lab presets, and curation.json
+  Installing, upgrading and uninstalling never touch this folder.
+  Presets saved on Windows (%APPDATA%\SHOBEATS\SHOBEATS FX\Presets\*.json) can be copied
+  into Presets/ above: the file format is the same.
+
+UNINSTALL
+  Run uninstall.sh from this zip (Terminal: bash uninstall.sh), or delete the two bundles
+  listed above. Your presets are kept.
+
+LATENCY
+  6 samples normally; about 23 ms more while the Pitch module is on. The plugin reports it,
+  so hosts with delay compensation keep tracks in time.

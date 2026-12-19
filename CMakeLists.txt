@@ -10,6 +10,18 @@ set(BUNDLE_ID "com.shobeats.shobeatsfx")
 set(MANUFACTURER_CODE "Shbt") # 4 chars, at least one uppercase
 set(PLUGIN_CODE "Shfx")       # 4 chars, unique per plugin
 
+# macOS: one universal binary (Apple Silicon + Intel) by default. Both values must be set
+# before project(); a value given on the command line (-D...) always wins. No effect on Windows.
+if(APPLE)
+    if(NOT DEFINED CMAKE_OSX_ARCHITECTURES)
+        set(CMAKE_OSX_ARCHITECTURES "arm64;x86_64" CACHE STRING "macOS architectures (universal by default)")
+    endif()
+    if(NOT DEFINED CMAKE_OSX_DEPLOYMENT_TARGET)
+        # 11.0 is the first macOS that runs on Apple Silicon; see docs/MACOS_PORT_AUDIT.md.
+        set(CMAKE_OSX_DEPLOYMENT_TARGET "11.0" CACHE STRING "Minimum macOS version")
+    endif()
+endif()
+
 project(${PRODUCT_NAME} VERSION 0.8.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
@@ -70,6 +82,10 @@ endif()
 # Plugin
 # ---------------------------------------------------------------------------
 set(SHOBEATS_FORMATS VST3)
+if(APPLE)
+    # Audio Unit v2 effect (type 'aufx', manufacturer 'Shbt', subtype 'Shfx').
+    list(APPEND SHOBEATS_FORMATS AU)
+endif()
 if(SHOBEATS_BUILD_STANDALONE)
     list(APPEND SHOBEATS_FORMATS Standalone)
 endif()
@@ -89,7 +105,11 @@ juce_add_plugin(${PRODUCT_NAME}
     IS_MIDI_EFFECT FALSE
     EDITOR_WANTS_KEYBOARD_FOCUS FALSE
     COPY_PLUGIN_AFTER_BUILD FALSE
-    VST3_CATEGORIES Fx Distortion Modulation Delay Reverb)
+    VST3_CATEGORIES Fx Distortion Modulation Delay Reverb
+    # Audio Unit identity (only used on macOS). The AU subtype is PLUGIN_CODE and the
+    # manufacturer is PLUGIN_MANUFACTURER_CODE: never change them after release, or Logic
+    # and other AU hosts will not find the plugin in existing projects.
+    AU_MAIN_TYPE kAudioUnitType_Effect)
 
 # Factory presets: JSON files compiled into the plugin.
 file(GLOB SHOBEATS_FACTORY_PRESETS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/presets/factory/*.json")

@@ -16,6 +16,7 @@
 
 #include <atomic>
 #include <thread>
+#include <vector>
 
 namespace
 {
@@ -51,10 +52,23 @@ struct Host
 
     explicit Host (const File& bundle)
     {
-        formats.addFormat (std::make_unique<VST3PluginFormat>());
         OwnedArray<PluginDescription> found;
-        VST3PluginFormat vst3;
-        vst3.findAllTypesForFile (found, bundle.getFullPathName());
+#if JUCE_PLUGINHOST_AU && JUCE_MAC
+        // A .component path loads the Audio Unit. The AU must be installed (registered with
+        // the system), e.g. in ~/Library/Audio/Plug-Ins/Components.
+        if (bundle.hasFileExtension ("component"))
+        {
+            formats.addFormat (std::make_unique<AudioUnitPluginFormat>());
+            AudioUnitPluginFormat au;
+            au.findAllTypesForFile (found, bundle.getFullPathName());
+        }
+        else
+#endif
+        {
+            formats.addFormat (std::make_unique<VST3PluginFormat>());
+            VST3PluginFormat vst3;
+            vst3.findAllTypesForFile (found, bundle.getFullPathName());
+        }
         if (found.isEmpty())
         {
             log ("ERROR: no plugin found in " + bundle.getFullPathName());
@@ -144,13 +158,92 @@ void finishInstance (std::unique_ptr<AudioPluginInstance> p)
     p.reset();
 }
 
+AudioProcessorParameter* findParameter (AudioPluginInstance& p, const String& name)
+{
+    for (auto* param : p.getParameters())
+        if (param->getName (64) == name)
+            return param;
+    return nullptr;
+}
+
+// Latency as the HOST sees it through the plugin format (VST3 restartComponent / AU latency
+// property), checked against the delay really measured by cross-correlation. Every switch
+// ending in " On" is off except Pitch (at 0 st, 100 % mix), so the output is a pure delay.
+bool checkHostLatency (Host& host)
+{
+    bool ok = true;
+    for (const double sr : { 44100.0, 48000.0, 88200.0, 96000.0 })
+    {
+        for (const bool pitchOn : { false, true })
+        {
+            auto p = host.create();
+            p->setPlayConfigDetails (2, 2, sr, blockSize);
+            p->prepareToPlay (sr, blockSize);
+            for (auto* param : p->getParameters())
+                if (param->getName (64).endsWithIgnoreCase (" On"))
+                    param->setValueNotifyingHost (0.0f);
+            if (auto* pitch = findParameter (*p, "Pitch On"))
+                pitch->setValueNotifyingHost (pitchOn ? 1.0f : 0.0f);
+            else
+                { log ("ERROR: no 'Pitch On' parameter"); return false; }
+
+            // Deliver the parameter changes (VST3 sends them with process calls), then let the
+            // plugin's message-thread timer report the new latency to the host.
+            AudioBuffer<float> silence (2, blockSize);
+            MidiBuffer midi;
+            for (int b = 0; b < 40; ++b) { silence.clear(); p->processBlock (silence, midi); }
+            pump (300);
+            for (int b = 0; b < 40; ++b) { silence.clear(); p->processBlock (silence, midi); }
+            pump (100);
+            const auto reported = p->getLatencySamples();
+
+            const auto maxLag = static_cast<int> (sr * 0.03);
+            const int n = maxLag + 16384;
+            std::vector<float> in (static_cast<size_t> (n)), out (static_cast<size_t> (n));
+            Random rng (5);
+            float lp = 0.0f;
+            for (auto& x : in)
+                x = 0.4f * (lp += 0.25f * ((rng.nextFloat() * 2.0f - 1.0f) - lp));
+            AudioBuffer<float> buffer (2, blockSize);
+            for (int start = 0; start < n; start += blockSize)
+            {
+                buffer.clear();
+                const auto len = std::min (blockSize, n - start);
+                for (int i = 0; i < len; ++i)
+                    for (int ch = 0; ch < 2; ++ch)
+                        buffer.setSample (ch, i, in[static_cast<size_t> (start + i)]);
+                p->processBlock (buffer, midi);
+                for (int i = 0; i < len; ++i)
+                    out[static_cast<size_t> (start + i)] = buffer.getSample (0, i);
+            }
+            int best = 0;
+            double bestValue = -1.0;
+            for (int lag = 0; lag <= maxLag; ++lag)
+            {
+                double acc = 0.0;
+                for (int i = maxLag; i < n; ++i)
+                    acc += static_cast<double> (in[static_cast<size_t> (i - lag)]) * out[static_cast<size_t> (i)];
+                if (acc > bestValue) { bestValue = acc; best = lag; }
+            }
+            const bool match = best == reported;
+            ok = ok && match;
+            log ("  latency " + String (sr / 1000.0, 1) + " kHz pitch " + (pitchOn ? "on " : "off")
+                 + ": host sees " + String (reported) + " samples, measured " + String (best)
+                 + (match ? "  OK" : "  MISMATCH"));
+            finishInstance (std::move (p));
+            pump (5);
+        }
+    }
+    return ok;
+}
+
 } // namespace
 
 int main (int argc, char* argv[])
 {
     if (argc < 2)
     {
-        std::fprintf (stderr, "usage: %s <path to ShobeatsFX.vst3> [scale] [--offscreen]\n", argv[0]);
+        std::fprintf (stderr, "usage: %s <path to ShobeatsFX.vst3 or ShobeatsFX.component> [scale] [--offscreen]\n", argv[0]);
         return 1;
     }
     for (int a = 2; a < argc; ++a)
@@ -273,6 +366,13 @@ int main (int argc, char* argv[])
         audio.join();
         finishInstance (std::move (p));
         pump (10);
+    }
+
+    scenario ("H: latency reported through the plugin format = measured delay (44.1 / 48 / 88.2 / 96 kHz, Pitch off and on)");
+    if (! checkHostLatency (host))
+    {
+        log ("ERROR: host-visible latency does not match the measured delay");
+        return 4;
     }
 
     log ("Module loaded after all scenarios: " + String (moduleLoaded() ? "yes" : "no"));
