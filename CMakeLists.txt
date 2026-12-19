@@ -176,6 +176,7 @@ endif()
 add_subdirectory(tools/preset_import)
 add_subdirectory(tools/sound_lab)
 add_subdirectory(tools/compat_render)
+add_subdirectory(tools/cpu_bench)
 
 # ---------------------------------------------------------------------------
 # Tests

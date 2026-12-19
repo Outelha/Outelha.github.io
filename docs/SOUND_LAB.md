@@ -142,3 +142,10 @@ build/tools/sound_lab/shobeats_sound_lab generate --out presets/lab --batches 5 
 - A rebuild compiles the new banks into the plugin.
 
 Change the rules in `SoundLab.cpp` and bump `generatorVersion` so older seeds stay meaningful.
+
+## Status in 0.8
+
+- The 409 Lab presets are unchanged. They are part of the 470-render compatibility check
+  (`tools/compat_render`), and all of them render bit-identically in 0.7 and 0.8.
+- The generator does not yet use the 0.8 controls (pitch, EQ, width, LFO matrix, new pedal
+  modes). New Lab batches therefore sound like 0.7 batches. Extending the rules is open work.
