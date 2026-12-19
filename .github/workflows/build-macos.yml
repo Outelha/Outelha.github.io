@@ -343,8 +343,9 @@ jobs:
           pattern: macos-renders-*
       - name: Compare (report numerical differences; fail on NaN/Inf, length or state mismatch)
         run: |
-          python3 -m pip install --quiet numpy
-          python3 -I tools/compare_renders.py macos-renders-arm64 macos-renders-x86_64 | tee arch-compare.md >> "$GITHUB_STEP_SUMMARY"
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet numpy
+          "$RUNNER_TEMP/venv/bin/python" tools/compare_renders.py macos-renders-arm64 macos-renders-x86_64 | tee arch-compare.md >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
           name: macos-arch-compare

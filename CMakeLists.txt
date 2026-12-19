@@ -24,6 +24,16 @@ endif()
 
 project(${PRODUCT_NAME} VERSION 0.8.0 LANGUAGES C CXX)
 
+# macOS: no fused multiply-add contraction. Apple Clang contracts a*b+c into one FMA
+# instruction on arm64 by default; MSVC (Windows x64) and GCC in ISO C++ mode do not. With
+# contraction the arm64 build rounds differently: renders drift (Resampler presets audibly in
+# their grain) and saved states change in the last digits (0.0 -> -3e-7). With it off, a Clang
+# build is bit-identical to the GCC reference on all 470 built-in renders and states
+# (see docs/MACOS_PORT_AUDIT.md). Applies to JUCE as well (parameter range conversions).
+if(APPLE)
+    add_compile_options(-ffp-contract=off)
+endif()
+
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)

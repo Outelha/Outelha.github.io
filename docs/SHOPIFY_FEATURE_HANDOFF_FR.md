@@ -8,7 +8,8 @@ Règles de rédaction pour la page :
 
 - Ne pas écrire « testé dans FL Studio » ni citer un DAW comme compatible : aucun test dans un DAW
   n'a encore été fait (la liste de tests FL Studio est prête : `FL_STUDIO_TEST_CHECKLIST.md`).
-- Ne pas annoncer macOS, AU ou AAX : seule la version Windows 64 bits VST3 existe.
+- Ne pas annoncer macOS ni Audio Unit sur la boutique tant que la section 7 ne dit pas
+  « prêt à annoncer » (signature + notarisation Apple et tests dans de vrais DAW). Pas d'AAX.
 - Ne pas écrire « pitch shifting transparent », « sans artefacts » ou « zéro latence ».
 - Ne pas citer d'autres plugins ni de presets tiers. Les presets tiers ne sont jamais fournis.
 - Les chiffres CPU viennent d'une machine de test (serveur cloud) : à présenter comme indicatifs.
@@ -67,7 +68,8 @@ avant validation. Les fichiers de test sont dans `audio-qa/` (voir section 5).
 | Installation / désinstallation | Testées automatiquement sur la machine de build : les presets de l'utilisateur sont conservés |
 | FL Studio | **Non testé** (test manuel à faire) |
 | Autres DAW | **Non testés** : ne rien annoncer |
-| macOS, AU, AAX | **Non disponibles** |
+| macOS (VST3 + AU, universel) | **Version de développement** : compilée et validée automatiquement, **pas signée, pas notarisée, aucun test dans un DAW** (voir section 7) |
+| AAX | **Non disponible** |
 | Projets et presets 0.7 | Chargement identique vérifié hors DAW |
 
 ## 4. Presets inclus
@@ -96,4 +98,56 @@ avant validation. Les fichiers de test sont dans `audio-qa/` (voir section 5).
    avertissement à l'installation.
 4. Texte de licence (EULA), prix et activation : **non définis**.
 5. Démos audio commerciales à produire.
-6. Pas de version macOS.
+6. macOS : signature Developer ID + notarisation Apple (identifiants Apple Developer à fournir),
+   puis tests manuels dans Logic Pro, FL Studio Mac, Ableton Live et REAPER (section 7).
+
+## 7. Version macOS (état au 19/12/2026, branche `claude/macos-0.8-universal`)
+
+**À ne pas encore annoncer sur la boutique.** La version Mac est une **version de
+développement** : elle est compilée et passe les validations automatiques, mais elle n'est ni
+signée ni notarisée par Apple, et aucun test n'a été fait dans un vrai DAW.
+
+| Élément | Statut |
+| --- | --- |
+| Formats | **VST3** (`ShobeatsFX.vst3`) et **Audio Unit** (`ShobeatsFX.component`, type effet) |
+| Architectures | **Universel** : Apple Silicon (arm64) et Intel (x86_64) dans un seul fichier, vérifié avec `lipo` |
+| macOS minimum | Compilé pour **macOS 11 (Big Sur)**. **Seul macOS 15 a été vérifié** (machines GitHub). Ne pas écrire « macOS 11 et plus » avant un test sur une version plus ancienne |
+| Compilation | Réussie sur GitHub Actions (Xcode 16.4) |
+| Validation automatique | Réussie sur Apple Silicon **et** sur Intel : tests unitaires, validation Apple `auval`, pluginval niveau 10 (VST3 et AU), test de création/suppression répétée avec interface ouverte, AddressSanitizer |
+| Latence | Déclarée correctement à l'hôte en VST3 et en AU, à 44,1 / 48 / 88,2 / 96 kHz, Pitch actif ou non (mesuré) |
+| Son | Identique à la version Windows dans les tolérances mesurées (voir `docs/MACOS_PORT_AUDIT.md`) |
+| Tests dans un vrai DAW | **Aucun** (Logic Pro, FL Studio Mac, Ableton Live, REAPER : à faire avec `docs/MACOS_TEST_CHECKLIST.md`) |
+| Installateur | Paquet `.pkg` et archive `.zip` créés ; installation, réinstallation et désinstallation testées automatiquement ; presets utilisateur conservés |
+| Signature Apple (Developer ID) | **Non** : aucun certificat Apple n'est configuré |
+| Notarisation Apple | **Non** |
+
+**Limites connues**
+- Sans signature ni notarisation, macOS bloque l'ouverture du `.pkg` (« développeur non
+  identifié »). C'est acceptable pour des testeurs internes, **pas pour des clients**.
+- Un projet DAW enregistré avec la VST3 ne s'ouvre pas en AU (et inversement) : les DAW les
+  traitent comme deux plugins. Les presets SHOBEATS, eux, sont communs aux deux formats et à Windows.
+- Pas d'AAX (Pro Tools).
+
+**Conditions pour annoncer macOS sur la boutique**
+1. Signature Developer ID et notarisation Apple réussies (le workflow les fait dès que les
+   identifiants Apple sont ajoutés comme secrets GitHub).
+2. Tests manuels réussis au minimum dans Logic Pro (AU) et un hôte VST3 sur Mac, sur Apple
+   Silicon et sur Intel.
+3. Ne citer comme compatibles que les DAW réellement testés.
+
+**Texte d'installation pour la boutique (à utiliser seulement une fois la version signée)**
+
+> **Installation sur Mac**
+> 1. Quittez votre logiciel de musique (DAW).
+> 2. Ouvrez le fichier `SHOBEATS-FX-0.8.0-macOS-Universal.pkg` et suivez les étapes.
+>    SHOBEATS FX est installé en VST3 et en Audio Unit, pour les Mac Apple Silicon et Intel.
+> 3. Ouvrez votre DAW. Logic Pro vérifie automatiquement les nouveaux plugins au démarrage ;
+>    dans les autres logiciels, lancez une nouvelle recherche de plugins si besoin.
+>
+> Vos presets sont enregistrés dans *Bibliothèque > Application Support > SHOBEATS > SHOBEATS FX*
+> (dans le Finder : *Aller > Aller au dossier…* puis `~/Library/Application Support/SHOBEATS/`).
+> Une mise à jour ou une désinstallation ne les efface jamais. Les presets créés sur Windows
+> peuvent être copiés dans le dossier `Presets`.
+>
+> **Désinstaller** : supprimez `ShobeatsFX.vst3` dans `/Library/Audio/Plug-Ins/VST3/` et
+> `ShobeatsFX.component` dans `/Library/Audio/Plug-Ins/Components/`.

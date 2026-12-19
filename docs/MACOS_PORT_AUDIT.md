@@ -87,36 +87,52 @@ still only reported from the message thread (timer / `prepareToPlay` / state loa
 what the JUCE AU wrapper expects: it posts `kAudioUnitProperty_Latency` changes on the
 message thread.
 
-## 4. Numerical tolerances
+## 4. Numerical behaviour across compilers and CPUs
 
-Bit-identical output across Windows (MSVC), Linux (GCC) and macOS (Apple Clang, arm64 and
-x86_64) is not guaranteed by the implementation: `std::sin`/`std::exp` differ by about one ulp
-between C libraries, and Clang fuses multiply-adds (FMA) on arm64. In feedback and modulated
-effects those ulp-level differences change individual sample values, without changing level
-or tone. The render-baseline test therefore compares fingerprints, not samples:
+### Root cause found: fused multiply-add on arm64 (fixed)
+
+The first Apple Silicon CI run differed from the Windows-equivalent reference more than
+expected: worst window level 0.34 dB, brightness up to 2.6 dB on 4 Sound Lab presets (all with
+the Resampler on), and saved plugin states differing in the last digits (`eqHighGain` 0.0
+saved as -3.35e-7, `mod1Amount` 0.0 as 4.7e-8, …). The Intel Mac run matched the reference
+to 0.0006 dB.
+
+Investigation:
+1. A local Linux Clang build with FMA forced on (`-mfma -ffp-contract=fast`) reproduced the
+   arm64 numbers **exactly** (0.3390 / 2.6262 / 0.6742 dB), so the cause is code generation,
+   not macOS.
+2. Bisecting the "Echoed Arpeggio" preset: −28 dB difference with the Resampler on, −106 dB
+   with only the Resampler off. Its sample clock (`phase >= 1.0f`) and quantiser
+   (`std::round`) are hard decisions that turn last-bit rounding differences into a different
+   grain pattern.
+3. The same Clang build with `-mfma -ffp-contract=off` is **bit-identical** to the GCC
+   reference: 470 of 470 renders and 470 of 470 saved states.
+
+**Root cause:** Apple Clang contracts `a*b + c` into one fused multiply-add on arm64 by
+default; MSVC (Windows x64, the shipped build) and GCC in ISO C++ mode do not. FMA rounds once
+instead of twice, which changes results in the last bit, also inside JUCE's parameter range
+conversions (hence the state digits).
+
+**Fix:** `-ffp-contract=off` for all macOS code (`CMakeLists.txt`, `if(APPLE)` only). The
+Windows build is unchanged. Cost: arm64 loses FMA fusion in DSP loops; CPU use is checked by
+the CI's `cpu_bench`.
+
+### Remaining expected differences and tolerances
+
+Apple's `libm` (`sinf`, `expf`, …) is not guaranteed to round every value exactly like
+Microsoft's or glibc's, so bit-identical output across Windows and macOS is not claimed. The
+render-baseline test therefore compares fingerprints, not samples:
 
 | Measure | Tolerance | Reason |
 | --- | --- | --- |
-| RMS of each 0.5 s window, per channel | ±0.75 dB | below a clearly audible level change (~1 dB) but far smaller than any broken effect, missing stage or wrong gain |
+| RMS of each 0.5 s window, per channel | ±0.75 dB | below a clearly audible level change (~1 dB), far smaller than any broken effect or wrong gain |
 | RMS of the first difference (brightness) | ±0.75 dB | catches tone/filter changes |
-| Brightness, presets with the **Resampler** on | ±4 dB | see below |
+| Brightness, presets with the Resampler on | ±4 dB | hard sample/hold and quantiser decisions amplify any last-bit difference (see above) |
 | Peak | ±1.5 dB | peaks of feedback/random effects move more than RMS |
 | Windows below −70 dBFS in both | ignored | silence vs. near-silence |
 | Latency | exact | |
 | NaN / Inf | none allowed | |
-| Saved plugin state (arm64 vs x86_64) | byte-identical | parameter/state compatibility must be exact |
+| Saved plugin state, arm64 vs x86_64 Mac | byte-identical | `tools/compare_renders.py`, job *Compare arm64 and x86_64 renders* |
 
-**Measured before any Mac run** (Linux, Clang with FMA forced on, `-mfma -ffp-contract=fast`,
-the closest local stand-in for arm64 code generation, against the GCC baseline): worst window
-RMS 0.34 dB, worst brightness 0.04 dB on presets without the Resampler, worst peak 0.67 dB.
-The only larger differences were brightness changes of up to 2.6 dB on 4 Sound Lab presets,
-all with the Resampler on. Bisecting the "Echoed Arpeggio" preset: the two builds differ by
-−28 dB (relative to the signal) with the Resampler on and by −106 dB with only the Resampler
-switched off. Its sample clock (`phase >= 1.0f`) and bit quantiser (`std::round`) are hard
-decisions, so an ulp of difference moves a sample-and-hold instant or a quantisation step:
-the grain/aliasing pattern changes, the level does not. This is a legitimate compiler/CPU
-difference, not a port bug. Making it bit-exact would change the Resampler's sound on
-Windows too, so it was not done.
-
-The measured deviations of each run are printed in the CI log (`render baseline: …` line) and
-the arm64 vs x86_64 sample comparison is attached to every run (`macos-arch-compare`).
+Every CI run prints its measured deviations (`render baseline: …`) and attaches the arm64 vs
+x86_64 sample comparison (`macos-arch-compare`, also in the run summary).
