@@ -238,9 +238,11 @@ jobs:
         continue-on-error: true
         run: |
           # The test binaries were built in the same workspace path, so their fixture paths resolve here.
-          stage/tools/shobeats_dsp_tests --reporter compact 2>&1 | tail -3
-          stage/tools/shobeats_plugin_tests --reporter compact 2>&1 | tee plugin-tests-${{ matrix.arch }}.txt | tail -5
-          stage/tools/shobeats_plugin_tests "[render-baseline]" -s 2>&1 | grep "render baseline:" | tee render-baseline-${{ matrix.arch }}.txt
+          # perl alarm = a portable time limit (macOS has no GNU timeout): a hung test cannot stall the job.
+          limit() { perl -e 'alarm shift; exec @ARGV' "$@"; }
+          limit 600 stage/tools/shobeats_dsp_tests --reporter compact 2>&1 | tail -3
+          limit 900 stage/tools/shobeats_plugin_tests --reporter compact 2>&1 | tee plugin-tests-${{ matrix.arch }}.txt | tail -5
+          limit 600 stage/tools/shobeats_plugin_tests "[render-baseline]" 2>&1 | grep "render baseline" | tee render-baseline-${{ matrix.arch }}.txt
 
       - name: Latency table on this architecture
         run: |
